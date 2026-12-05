@@ -25,6 +25,8 @@ reduce_to_owner    reduce every gradient bucket to the rank that owns those para
                    (zero_optimization.use_multi_rank_bucket_allreduce = false) instead of all-reducing it to every
                    rank and discarding the copy on the ranks that do not own it. Measured slower on two ranks.
 """
+import functools
+import types
 
 
 def _zero_optimizer(engine):
@@ -32,38 +34,50 @@ def _zero_optimizer(engine):
     return optimizer if type(optimizer).__name__ == "DeepSpeedZeroOptimizer" else None
 
 
+class _Flattened:
+    """What `self.flatten(tensors)` returns during the step: `.to(dtype)` fills the fp32 buffer directly."""
+
+    def __init__(self, flatten, tensors):
+        self.flatten, self.tensors = flatten, list(tensors)
+
+    def to(self, dtype, *args, **kwargs):
+        import torch
+
+        tensors = self.tensors
+        if args or kwargs or not tensors or not isinstance(dtype, torch.dtype) or dtype == tensors[0].dtype:
+            return self.flatten(tensors).to(dtype, *args, **kwargs)
+        flat = torch.empty(sum(t.numel() for t in tensors), dtype=dtype, device=tensors[0].device)
+        offset = 0
+        for tensor in tensors:
+            flat.narrow(0, offset, tensor.numel()).copy_(tensor.reshape(-1))
+            offset += tensor.numel()
+        return flat
+
+
+_MISSING = object()
+
+
+def _step_casting_while_flattening(self, closure=None):
+    """DeepSpeedZeroOptimizer.step with self.flatten returning _Flattened. The optimizer's own flatten is read at
+    each step (not captured when the path was installed), so a copy of the optimizer flattens with its own."""
+    flatten, saved = self.flatten, vars(self).get("flatten", _MISSING)
+    self.flatten = functools.partial(_Flattened, flatten)
+    try:
+        return type(self).step(self, closure)
+    finally:
+        if saved is _MISSING:
+            del self.flatten
+        else:
+            self.flatten = saved
+
+
+_step_casting_while_flattening._starvla_cast_while_flattening = True
+
+
 def _cast_while_flattening(zero_optimizer):
     """DeepSpeedZeroOptimizer.step (0.16.9) calls self.flatten in two places, both followed by .to(dtype of the fp32
     partition). During step(), self.flatten returns an object whose .to() fills the fp32 buffer directly."""
-    import types
-
-    import torch
-
-    flatten, original = zero_optimizer.flatten, type(zero_optimizer).step
-
-    class Flattened:
-        def __init__(self, tensors):
-            self.tensors = list(tensors)
-
-        def to(self, dtype, *args, **kwargs):
-            tensors = self.tensors
-            if args or kwargs or not tensors or not isinstance(dtype, torch.dtype) or dtype == tensors[0].dtype:
-                return flatten(tensors).to(dtype, *args, **kwargs)
-            flat = torch.empty(sum(t.numel() for t in tensors), dtype=dtype, device=tensors[0].device)
-            offset = 0
-            for tensor in tensors:
-                flat.narrow(0, offset, tensor.numel()).copy_(tensor.reshape(-1))
-                offset += tensor.numel()
-            return flat
-
-    def step(self, closure=None):
-        self.flatten = Flattened
-        try:
-            return original(self, closure)
-        finally:
-            self.flatten = flatten
-
-    zero_optimizer.step = types.MethodType(step, zero_optimizer)
+    zero_optimizer.step = types.MethodType(_step_casting_while_flattening, zero_optimizer)
 
 
 def cast_while_flattening(engine):
@@ -72,7 +86,6 @@ def cast_while_flattening(engine):
         return False
     if not getattr(optimizer.step, "_starvla_cast_while_flattening", False):
         _cast_while_flattening(optimizer)
-        optimizer.step.__func__._starvla_cast_while_flattening = True
     return True
 
 

@@ -21,6 +21,7 @@ weight decay keep the decay below fp32 rounding. The framework's own sub-models 
 source: ABot-M0 runs its VGGT-1B spatial model's aggregator under no_grad only and leaves it trainable too.
 """
 import ast
+import functools
 import inspect
 import textwrap
 
@@ -94,15 +95,17 @@ def _calls_under_no_grad(cls, name):
     return bool(calls) and all(calls) and all(aliases)
 
 
+def _check(name, module, args):
+    """Forward pre-hook: reads the module it is called for (a copy's own training flag), holds only the name."""
+    if torch.is_grad_enabled() and module.training:
+        raise RuntimeError(f"[starVLA.fast] frozen_no_grad froze {name}, which runs here with gradients enabled "
+                           f"(upstream trains it); run with STARVLA_FAST=all,-frozen_no_grad")
+
+
 def _guard(name, module):
     """Fail loudly if a frozen sub-model is ever run with gradients enabled in training: upstream would train it."""
-    def check(*_):
-        if torch.is_grad_enabled() and module.training:
-            raise RuntimeError(f"[starVLA.fast] frozen_no_grad froze {name}, which runs here with gradients enabled "
-                               f"(upstream trains it); run with STARVLA_FAST=all,-frozen_no_grad")
-
     for part in (module, *module.children()):
-        part.register_forward_pre_hook(check)
+        part.register_forward_pre_hook(functools.partial(_check, name))
 
 
 def _mentions(cls, name):

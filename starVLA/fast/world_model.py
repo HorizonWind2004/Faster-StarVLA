@@ -15,13 +15,16 @@ Applies only where the interface's encoder is the code described above (checked 
 keeps its padded T5 outputs, which depend on the padding length, and is left alone.
 
 Upstream leaves UMT5 in training mode during training, with its dropout (rate 0.1) active. Dropout on fewer positions
-draws other masks and moves the random stream for everything after it, so while the encoder has an active dropout
-the upstream encoding runs unchanged: in training as upstream configures it this path does nothing; it applies to
-evaluation and inference (and to a recipe that puts the text encoder in eval mode).
+draws other masks and moves the random stream for everything after it, so while any module of the encoder is in
+training mode (the encoder itself, or a dropout or attention module switched back to training under an encoder in
+eval mode) the upstream encoding runs unchanged: in training as upstream configures it this path does nothing; it
+applies to evaluation and inference (and to a recipe that puts the whole text encoder in eval mode).
 """
 import inspect
 
 import torch
+
+from starVLA.fast import _owned
 
 _UPSTREAM_MARKERS = ('padding="max_length"', "embeds[:seq_len]", "new_zeros(max_length - embeds.size(0)")
 
@@ -38,20 +41,42 @@ def _zero_padded_upstream(backbone):
 
 
 def _active_dropout(module):
-    return module.training and any(isinstance(m, torch.nn.Dropout) and m.p > 0 for m in module.modules())
-
-
-def text_longest(backbone):
-    """Backbone hook: True if the backbone is Wan's interface and its text encoding was replaced."""
-    if not all(hasattr(backbone, name) for name in ("tokenizer", "text_encoder")) or not _zero_padded_upstream(backbone):
-        return False
-    if getattr(backbone._encode_text, "_starvla_text_longest", False):
+    """May the encoder draw random numbers? True if any of its modules is in training mode: the parent's flag says
+    nothing about its children (`encoder.eval()` followed by `dropout.train()` for Monte Carlo dropout), and UMT5
+    applies dropout both through nn.Dropout modules and functionally, gated by its attention modules' own flags.
+    One pass over the encoder's modules per call: in training the encoder itself ends it; in eval mode it reads the
+    flag of every module (UMT5-XXL: 486 modules, about 0.5 ms of host time on a busy CPU)."""
+    if module.training:
         return True
-    upstream = backbone._encode_text
+    return any(child is not None and _active_dropout(child) for child in module._modules.values())
 
-    def _encode_text(instructions, max_length=512):
+
+class _LongestText(_owned.Owned):
+    """The interface's _encode_text, replaced on the instance; holds the backbone (a deep or shallow copy of it
+    encodes with its own text encoder)."""
+
+    _starvla_text_longest = True
+    _method_name = "_encode_text"
+    reported = False
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.replaced = vars(owner).get("_encode_text")
+
+    def original(self, *args, **kwargs):
+        if self.replaced is not None:
+            return self.replaced(*args, **kwargs)
+        return type(self.owner)._encode_text(self.owner, *args, **kwargs)
+
+    def __call__(self, instructions, max_length=512):
+        backbone = self.owner
         if _active_dropout(backbone.text_encoder):  # other dropout masks, another random stream: keep upstream's
-            return upstream(instructions, max_length=max_length)
+            if not self.reported:
+                self.reported = True
+                print(f"[starVLA.fast] text_longest: not applicable while a module of the text encoder is in training "
+                      f"mode (its dropout would draw other masks on fewer positions); upstream's {max_length}-token "
+                      f"encoding runs", flush=True)
+            return self.original(instructions, max_length=max_length)
         device = next(backbone.text_encoder.parameters()).device
         text_inputs = backbone.tokenizer(
             instructions,
@@ -76,8 +101,14 @@ def text_longest(backbone):
         )
         return text_embeds.to(dtype=torch.bfloat16)
 
-    _encode_text._starvla_text_longest = True
-    backbone._encode_text = _encode_text
+
+def text_longest(backbone):
+    """Backbone hook: True if the backbone is Wan's interface and its text encoding was replaced."""
+    if not all(hasattr(backbone, name) for name in ("tokenizer", "text_encoder")) or not _zero_padded_upstream(backbone):
+        return False
+    if getattr(backbone._encode_text, "_starvla_text_longest", False):
+        return True
+    _owned.install(backbone, "_encode_text", _LongestText(backbone))
     return True
 
 

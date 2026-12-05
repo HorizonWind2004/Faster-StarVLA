@@ -39,6 +39,7 @@ logger = initialize_overwatch(__name__)
 IGNORE_INDEX = -100
 
 from starVLA.model.framework.base_framework import baseframework
+from starVLA.fast.condition_once import repeat_condition
 from starVLA.model.framework.share_tools import merge_framework_config
 from starVLA.model.modules.action_model.LayerwiseFM_ActionHeader import LayerwiseFlowmatchingActionHead, get_action_model
 from starVLA.model.modules.world_model import get_world_model
@@ -102,6 +103,10 @@ class Wan_PI(baseframework):
       - Wan2.2-TI2V DiT (UMT5 + VAE + WanTransformer3D) for features
       - Layer-wise cross-DiT flow-matching head fed by all transformer layers
     """
+
+    # the conditioning handed to the action DiT is repeated with repeat_condition, which states the repetition (the
+    # starVLA.fast path condition_once projects it once per sample)
+    marks_repeated_condition = True
 
     def __init__(self, config: Optional[dict] = None, **kwargs) -> None:
         super().__init__()
@@ -188,7 +193,7 @@ class Wan_PI(baseframework):
                 else 2
             )
             actions_target_repeated = actions_target.repeat(repeated_diffusion_steps, 1, 1)
-            vl_embs_list_repeated = [h.repeat(repeated_diffusion_steps, 1, 1) for h in vl_embs_list]
+            vl_embs_list_repeated = [repeat_condition(h, repeated_diffusion_steps) for h in vl_embs_list]
 
             state_repeated = None
             if state is not None:

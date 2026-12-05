@@ -25,6 +25,7 @@ logger = initialize_overwatch(__name__)
 IGNORE_INDEX = -100
 
 from starVLA.model.framework.base_framework import baseframework
+from starVLA.fast.condition_once import repeat_condition
 from starVLA.model.framework.share_tools import merge_framework_config
 from starVLA.model.modules.action_model.AML_ActionHeader import FlowmatchingActionHead, get_action_model
 from starVLA.model.modules.vlm import get_vlm_model
@@ -99,6 +100,10 @@ class ABot_M0(baseframework):
     Focus: Predict future continuous actions conditioned on images + instruction,
     significantly outperforms GR00T on large action_dim * action_chunk.
     """
+
+    # the conditioning handed to the action DiT is repeated with repeat_condition, which states the repetition (the
+    # starVLA.fast path condition_once projects it once per sample)
+    marks_repeated_condition = True
 
     def __init__(
         self,
@@ -187,7 +192,7 @@ class ABot_M0(baseframework):
             )
 
             actions_target_repeated = actions_target.repeat(repeated_diffusion_steps, 1, 1)
-            last_hidden_repeated = last_hidden.repeat(repeated_diffusion_steps, 1, 1)
+            last_hidden_repeated = repeat_condition(last_hidden, repeated_diffusion_steps)
 
             state_repeated = None
             if state is not None:

@@ -297,6 +297,8 @@ def _check(family):
     # transformers 5 builds its masks differently: attn_mask checks its builder against the installed one first
     expected = [p for p in BACKBONE_PATHS if not (p == "attn_mask" and p in skipped)]
     assert sorted(applied) == sorted(expected) and set(skipped) <= {"attn_mask"}, (applied, skipped)
+    with torch.no_grad():  # hidden_only's first call runs the default forward and decides (text only: no grid cached)
+        model(input_ids=torch.randint(5, 140, (2, 9)), output_hidden_states=True, return_dict=True)
 
     # DeepSpeed ZeRO-3: parameters exist only inside their module's forward, the lazily computed logits included.
     # First, so that the patched forward meets these grids with nothing cached.
@@ -817,37 +819,61 @@ def test_video_prep():
 
 
 def _check_condition_once():
-    """The action DiT with conditioning that is 4 copies of 3 rows (what the flow-matching frameworks hand it): with
-    condition_once the key / value projections see 3 rows instead of 12, and loss and gradients are the same up to
-    rounding (fp64 here). Conditioning that is not repeated runs as before."""
+    """The action DiT with conditioning that is 4 copies of 3 rows, made with repeat_condition (what the flow-matching
+    frameworks hand it): with condition_once the key / value projections see 3 rows instead of 12, and loss and
+    gradients are the same up to rounding (fp64 here). Conditioning that is not repeated runs as before."""
     from starVLA.fast import condition_once
+    from starVLA.fast.condition_once import repeat_condition
     from starVLA.model.modules.action_model.flow_matching_head.cross_attention_dit import DiT
 
-    def step(layerwise, repeats):
+    class Framework(torch.nn.Module):  # a framework whose forward marks its repeated conditioning
+        marks_repeated_condition = True
+
+        def __init__(self, dit):
+            super().__init__()
+            self.dit = dit
+
+        def forward(self, *args, **kwargs):
+            return self.dit(*args, **kwargs)
+
+    projected, projections = [], set()
+    linear = torch.nn.Linear.forward
+
+    def counted(module, x):  # the rows each cross-attention key projection computes
+        if module in projections:
+            projected.append(x.shape[0])
+        return linear(module, x)
+
+    def step(layerwise, repeats, fast):
         torch.manual_seed(0)
         dit = DiT(num_attention_heads=4, attention_head_dim=16, output_dim=32, num_layers=4, dropout=0.0,
                   interleave_self_attention=True, cross_attention_dim=48).train().double()
-        condition = [torch.randn(3, 11, 48, dtype=torch.double).repeat(repeats, 1, 1) for _ in range(4)]
+        if fast:
+            assert condition_once.apply(Framework(dit))
+        condition = [repeat_condition(torch.randn(3, 11, 48, dtype=torch.double), repeats) for _ in range(4)]
         mask = torch.ones(3 * repeats, 11, dtype=torch.bool)
         mask[:, -2:] = False
-        projected = []
-        for block in dit.transformer_blocks:
-            if block.attn1.is_cross_attention:
-                block.attn1.to_k.register_forward_hook(lambda module, args, output: projected.append(args[0].shape[0]))
+        projected.clear()
+        projections.clear()
+        projections.update(block.attn1.to_k for block in dit.transformer_blocks if block.attn1.is_cross_attention)
         loss = dit(hidden_states=torch.randn(3 * repeats, 5, 64, dtype=torch.double),
                    encoder_hidden_states=condition if layerwise else condition[0],
                    timestep=torch.randint(0, 1000, (3 * repeats,)), encoder_attention_mask=mask,
                    return_pre_output=True).pow(2).mean()
         loss.backward()
-        return loss.item(), torch.cat([p.grad.flatten() for p in dit.parameters() if p.grad is not None]), projected, dit
+        return loss.item(), torch.cat([p.grad.flatten() for p in dit.parameters() if p.grad is not None]), list(projected)
 
-    cases = [(layerwise, repeats) for layerwise in (False, True) for repeats in (4, 1)]
-    before = [step(*case) for case in cases]
-    assert condition_once.apply(step(False, 1)[3]) and not condition_once.apply(torch.nn.Linear(2, 2))
-    for (layerwise, repeats), (loss, grads, projected, _) in zip(cases, before):
-        fast_loss, fast_grads, fast_projected, _ = step(layerwise, repeats)
-        assert abs(fast_loss - loss) <= 1e-12 * abs(loss) and (fast_grads - grads).norm() <= 1e-10 * grads.norm()
-        assert projected == [3 * repeats] * 2 and fast_projected == [3] * 2, (projected, fast_projected)
+    torch.nn.Linear.forward = counted
+    try:
+        cases = [(layerwise, repeats) for layerwise in (False, True) for repeats in (4, 1)]
+        before = [step(*case, fast=False) for case in cases]
+        assert not condition_once.apply(torch.nn.Linear(2, 2))
+        for (layerwise, repeats), (loss, grads, projected_before) in zip(cases, before):
+            fast_loss, fast_grads, fast_projected = step(layerwise, repeats, fast=True)
+            assert abs(fast_loss - loss) <= 1e-12 * abs(loss) and (fast_grads - grads).norm() <= 1e-10 * grads.norm()
+            assert projected_before == [3 * repeats] * 2 and fast_projected == [3] * 2, (projected_before, fast_projected)
+    finally:
+        torch.nn.Linear.forward = linear
     print("ok condition_once: key / value projections on 3 rows instead of 12, loss and gradients equal to rounding")
 
 
@@ -974,8 +1000,8 @@ def test_compile_fallbacks():
         assert regional.apply_world_model(World(name)), name
     assert not regional.apply_world_model(torch.nn.Linear(2, 2))
 
-    def broken(x):  # the first compiled call fails: from then on the eager forward runs
-        raise RuntimeError("cannot compile this")
+    def broken(x):  # the first compiled call fails in the compiler: from then on the eager forward runs
+        raise torch._dynamo.exc.Unsupported("cannot compile this")
 
     original_compile = torch.compile
     torch.compile = lambda function, **kwargs: broken
@@ -1071,7 +1097,7 @@ def test_other_backbones():
         def compiled(*args, **kw):
             attempts.append(type(function.__self__.inner).__name__)
             if isinstance(function.__self__.inner, torch.nn.Linear):
-                raise RuntimeError("cannot trace this kernel")
+                raise torch._dynamo.exc.Unsupported("cannot trace this kernel")
             return function(*args, **kw)
         return compiled
 
@@ -1079,7 +1105,8 @@ def test_other_backbones():
     torch.compile = fake_compile
     try:
         layers = [Linear(), Full(), Linear(), Full()]
-        calls = [regional._compiled_for_training(layer.forward, dynamic=True) for layer in layers]
+        failed = set()  # the layers of one model, compiled together
+        calls = [regional._compiled_for_training(layer.forward, dynamic=True, failed=failed) for layer in layers]
     finally:
         torch.compile = original_compile
     x = torch.ones(1, 2, requires_grad=True)

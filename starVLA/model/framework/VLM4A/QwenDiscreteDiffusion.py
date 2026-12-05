@@ -24,6 +24,7 @@ import torch
 
 from deployment.model_server.tools.image_tools import to_pil_preserve
 from starVLA.model.framework.base_framework import baseframework
+from starVLA.fast.condition_once import repeat_condition
 from starVLA.model.framework.share_tools import (
     merge_framework_config,
     populate_layerwise_dit_cfg,
@@ -125,6 +126,10 @@ class Qwen_DiscreteDiffusion(baseframework):
     Layer-wise cross-attention over multi-layer VLM hidden states (QwenPI shape).
     """
 
+    # the conditioning handed to the action DiT is repeated with repeat_condition, which states the repetition (the
+    # starVLA.fast path condition_once projects it once per sample)
+    marks_repeated_condition = True
+
     def __init__(
         self,
         config: Optional[dict] = None,
@@ -202,7 +207,7 @@ class Qwen_DiscreteDiffusion(baseframework):
 
             repeated_diffusion_steps = int(self.config.framework.action_model.get("repeated_diffusion_steps", 2))
             actions_target_repeated = actions_target.repeat(repeated_diffusion_steps, 1, 1)
-            vl_embs_list_repeated = [h.repeat(repeated_diffusion_steps, 1, 1) for h in vl_embs_list]
+            vl_embs_list_repeated = [repeat_condition(h, repeated_diffusion_steps) for h in vl_embs_list]
 
             state_repeated = None
             if state is not None:

@@ -46,6 +46,7 @@ IM_START_TOKEN_INDEX = 151644  # <|im_start|>
 IM_END_TOKEN_INDEX = 151645  # <|im_end|>
 
 from starVLA.model.framework.base_framework import baseframework
+from starVLA.fast.condition_once import repeat_condition
 from starVLA.model.framework.share_tools import merge_framework_config
 from starVLA.model.modules.action_model.GR00T_ActionHeader import FlowmatchingActionHead, get_action_model
 from starVLA.model.modules.vlm import get_vlm_model
@@ -155,6 +156,10 @@ class LangForce(baseframework):
       - LangForce utilizes Qwen3-VL and extends the vocabulary with specialized tokens that serve as Latent Action Queries.
         Missing ``<|action_i|>`` tokens are now added and initialized automatically at construction time.
     """
+
+    # the conditioning handed to the action DiT is repeated with repeat_condition, which states the repetition (the
+    # starVLA.fast path condition_once projects it once per sample)
+    marks_repeated_condition = True
 
     def __init__(
         self,
@@ -842,8 +847,8 @@ class LangForce(baseframework):
             else:
                 priori_cond_base = priori_action_hidden
 
-            priori_cond = priori_cond_base.repeat(repeated_diffusion_steps, 1, 1).float()
-            posteriori_cond = posteriori_action_hidden.repeat(repeated_diffusion_steps, 1, 1).float()
+            priori_cond = repeat_condition(priori_cond_base, repeated_diffusion_steps, dtype=torch.float32)
+            posteriori_cond = repeat_condition(posteriori_action_hidden, repeated_diffusion_steps, dtype=torch.float32)
             state_repeated = state_tensor.repeat(repeated_diffusion_steps, 1, 1) if state_tensor is not None else None
 
             prior_loss = self.action_model(priori_cond, actions_target_repeated, state_repeated)

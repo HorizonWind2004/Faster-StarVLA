@@ -19,6 +19,7 @@ To add a fast path: a module here with `apply(target) -> bool` (False = does not
 """
 import importlib
 import os
+import weakref
 from typing import NamedTuple
 
 
@@ -93,7 +94,7 @@ FAST_PATHS = {  # applied in this order
     "text_longest": FastPath(False, "backbone", "world_model:text_longest",
                              "Wan: the UMT5 text encoder on the batch's longest instruction instead of 512 padded "
                              "tokens (upstream zeroes every position past the instruction afterwards); only while "
-                             "the encoder has no active dropout (evaluation, inference)"),
+                             "no module of the encoder is in training mode (evaluation, inference)"),
     "frozen_no_grad": FastPath(False, "framework", "frozen:apply",
                                "sub-models that run under torch.no_grad only but are left trainable (Wan: the UMT5 "
                                "text encoder and the VAE, 6.5 B parameters; ABot-M0: its VGGT-1B spatial model) are "
@@ -101,7 +102,8 @@ FAST_PATHS = {  # applied in this order
                                "clipping norm differs in rounding; a frozen one run with gradients raises"),
     "condition_once": FastPath(False, "framework", "condition_once:apply",
                                "the action DiT projects its conditioning once per sample, not once per repeated "
-                               "copy (the frameworks repeat it for several noise levels per sample)"),
+                               "copy (the frameworks repeat it for several noise levels per sample and mark the "
+                               "repetition with condition_once.repeat_condition)"),
     "compile_head": FastPath(False, "framework", "compile:apply_head",
                              "the blocks of the action head (DiT heads, the adapter head) compiled with Inductor for training calls"),
     # before unused_views, which wraps it: the views that remain are the ones embedded together
@@ -209,7 +211,8 @@ def _run(hook, target):
     return applied, skipped
 
 
-_accelerated = set()  # ids of the Hugging Face models that went through the backbone hook
+_accelerated = weakref.WeakSet()  # the Hugging Face models that went through the backbone hook (not their ids: an id is
+# reused once a model is collected, and a new model at that address would be taken for the old one)
 # where a framework that builds its backbone itself (not with get_vlm_model) keeps it: MiniCPM-RobotManip's
 # released checkpoint is one model, `vlm` (MiniCPM-V 4.6) + action head
 _INNER_BACKBONES = ("model.vlm",)
@@ -224,7 +227,10 @@ class InnerBackbone:
 
 def accelerate_backbone(vlm):
     """Backbone fast paths for a VLM interface (anything whose `.model` is the Hugging Face model). Returns `vlm`."""
-    _accelerated.add(id(getattr(vlm, "model", vlm)))
+    try:
+        _accelerated.add(getattr(vlm, "model", vlm))
+    except TypeError:  # not weak-referenceable: the framework hook may run the (idempotent) backbone paths again
+        pass
     _run("backbone", vlm)
     return vlm
 
@@ -236,7 +242,7 @@ def accelerate_framework(framework):
         inner = framework
         for name in path.split("."):
             inner = getattr(inner, name, None)
-        if callable(getattr(inner, "parameters", None)) and id(inner) not in _accelerated:
+        if callable(getattr(inner, "parameters", None)) and inner not in _accelerated:
             accelerate_backbone(InnerBackbone(inner))
     _run("framework", framework)
     return framework
@@ -245,6 +251,9 @@ def accelerate_framework(framework):
 def accelerate_engine(engine):
     """Optimizer-side fast paths for the engine the trainer steps (the DeepSpeed engine Accelerate returns)."""
     if not getattr(engine, "_starvla_fast", False):
+        from starVLA.fast import openpi
+
+        openpi.require_deepspeed(engine)  # whatever is selected: a path installed on the model may not fit this engine
         _run("engine", engine)
         try:
             engine._starvla_fast = True

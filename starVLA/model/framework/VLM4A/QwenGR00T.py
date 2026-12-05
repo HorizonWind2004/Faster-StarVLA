@@ -32,6 +32,7 @@ logger = initialize_overwatch(__name__)
 IGNORE_INDEX = -100
 
 from starVLA.model.framework.base_framework import baseframework
+from starVLA.fast.condition_once import repeat_condition
 from starVLA.model.framework.share_tools import merge_framework_config
 from starVLA.model.modules.action_model.GR00T_ActionHeader import FlowmatchingActionHead, get_action_model
 from starVLA.model.modules.vlm import get_vlm_model
@@ -135,6 +136,10 @@ class Qwen_GR00T(baseframework):
     Focus: Predict future continuous actions conditioned on images + instruction.
     """
 
+    # the conditioning handed to the action DiT is repeated with repeat_condition, which states the repetition (the
+    # starVLA.fast path condition_once projects it once per sample)
+    marks_repeated_condition = True
+
     def __init__(
         self,
         config: Optional[dict] = None,
@@ -202,7 +207,7 @@ class Qwen_GR00T(baseframework):
                 else 4
             )
             actions_target_repeated = actions_target.repeat(repeated_diffusion_steps, 1, 1)
-            last_hidden_repeated = last_hidden.repeat(repeated_diffusion_steps, 1, 1)
+            last_hidden_repeated = repeat_condition(last_hidden, repeated_diffusion_steps)
             if backbone_attention_mask is not None:
                 backbone_attention_mask = backbone_attention_mask.repeat(repeated_diffusion_steps, 1).to(
                     dtype=torch.bool

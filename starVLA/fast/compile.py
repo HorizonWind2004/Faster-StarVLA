@@ -12,12 +12,15 @@ unchanged (the layer's `forward` attribute is replaced, the layer is not wrapped
 """
 import gc
 import inspect
+import threading
 
 import torch
+import torch._dynamo
+
+from starVLA.fast import _owned
 
 _gc = {"layers": 0, "calls": 0, "frozen": False, "reported": False}
 _FREEZE_AFTER_STEPS = 4  # training forwards before the freeze
-_failed_kinds = set()
 
 
 def _raise_cache_limits(entries):
@@ -30,44 +33,100 @@ def _raise_cache_limits(entries):
     _gc["layers"] += entries
 
 
-# Inductor settings for the action heads, applied to their compiled code only (forward and backward):
-#   fallback_random: random operations (the DiT heads' dropout) use eager's kernels and generator. Otherwise compiled
-#     dropout draws its masks from Inductor's own random stream, so a compiled step uses other masks than the default.
-#   triton.coalesce_tiling_analysis off: the analysis does not support dynamic shapes (Inductor's own note) and
-#     intermittently failed on a DiT block (a sympy assertion: sympy decides is_constant at random sample points).
-HEAD_OPTIONS = {"fallback_random": True, "triton.coalesce_tiling_analysis": False}
+# Inductor settings, applied to the compiled code of these paths only (forward and backward):
+#   fallback_random: random operations (dropout) use eager's kernels and generator. Otherwise compiled dropout draws
+#     its masks from Inductor's own random stream, so a compiled step uses other masks than the default and leaves the
+#     generator in another state. Every compiled path gets it: a language model or vision tower configured with
+#     attention / hidden dropout has random operations as well (the default recipes have none there, and the option
+#     changes nothing in a graph without random operations).
+#   triton.coalesce_tiling_analysis off (action heads): the analysis does not support dynamic shapes (Inductor's own
+#     note) and intermittently failed on a DiT block (a sympy assertion: sympy decides is_constant at random sample
+#     points).
+RANDOM_OPTIONS = {"fallback_random": True}
+HEAD_OPTIONS = {**RANDOM_OPTIONS, "triton.coalesce_tiling_analysis": False}
 
 
-def _compiled_for_training(eager, dynamic, options=None):
-    compiled = torch.compile(eager, dynamic=dynamic, **({"options": options} if options else {}))
-    state = {"works": None}  # None until the first compiled call has returned
-    kind = _kind(eager)  # layers of one structure: once one fails to compile, the others are not tried
+class _CompiledForTraining(_owned.Owned):
+    """`owner.<name>` replaced on the instance: compiled for calls with gradients, the method itself otherwise.
 
-    def call(*args, **kwargs):
-        if not torch.is_grad_enabled() or state["works"] is False:
-            return eager(*args, **kwargs)
-        if state["works"] is None and kind in _failed_kinds:
-            state["works"] = False
-            return eager(*args, **kwargs)
+    It holds the module and the method's name, not a bound method or a closure: a deep copy of the module gets a
+    wrapper that calls the copy, and the module stays picklable. The compiled callable is a cache: it is not copied or
+    pickled, and a copy compiles its own on its first training call. Any other callable (`eager` that is not the
+    class's method of a module) is kept as it is."""
+
+    def __init__(self, eager, dynamic, options=None, failed=None):
+        owner, name = getattr(eager, "__self__", None), getattr(eager, "__name__", None)
+        method = isinstance(owner, torch.nn.Module) and getattr(type(owner), name, None) is getattr(eager, "__func__", 0)
+        self.owner, self.name = (owner, name) if method else (None, None)
+        self.fixed = None if method else eager  # anything else: called as it is
+        self.dynamic, self.options = dynamic, options
+        self.kind = _kind(eager)  # layers of one structure: once one fails to compile, the others are not tried
+        # the structures that failed to compile, shared by the layers compiled together (one model's layer list), not
+        # by the process: another model, or a later input, is not affected by one failure
+        self.failed = set() if failed is None else failed
+        self.works = None  # None until the first compiled call has returned
+        self._bind()
+        self.compiled = self._compile()
+
+    def _bind(self):
+        self.eager = self.fixed if self.fixed is not None else getattr(type(self.owner), self.name).__get__(self.owner)
+
+    @property
+    def __signature__(self):  # the replaced method's parameters, for callers that inspect them
+        return inspect.signature(self.eager)
+
+    def _compile(self):
+        return torch.compile(self.eager, dynamic=self.dynamic, **({"options": self.options} if self.options else {}))
+
+    def __getstate__(self):  # deepcopy and pickle: the module (rebound by deepcopy's memo), not what was built from it
+        state = dict(vars(self))
+        del state["eager"], state["compiled"]
+        state["works"] = None
+        return state
+
+    def __setstate__(self, state):
+        vars(self).update(state)
+        self._bind()
+        self.compiled = None  # compiled again on the first training call of the copy
+        if self.owner is not None:  # one more compiled layer in this process (its cache entry, the freeze warm-up)
+            _raise_cache_limits(1)
+
+    def _rebound(self):  # a shallow copy of the module: its own bound method, compiled anew
+        self.works = None
+        self._bind()
+        self.compiled = None
+
+    def __call__(self, *args, **kwargs):
+        if not torch.is_grad_enabled() or self.works is False:
+            return self.eager(*args, **kwargs)
+        if self.works is None and self.kind in self.failed:
+            self.works = False
+            return self.eager(*args, **kwargs)
+        if self.compiled is None:
+            self.compiled = self._compile()
         try:
-            out = compiled(*args, **kwargs)
-        except Exception as error:
-            if state["works"]:  # it has worked before: this is the caller's error
+            out = self.compiled(*args, **kwargs)
+        except torch._dynamo.exc.TorchDynamoException as error:
+            # Only the compiler's own errors (tracing, Inductor: raised before the compiled code runs) lead to the
+            # eager forward; any other exception is the call's, and propagates as it would without the path.
+            if self.works:  # it has worked before: this is the caller's error
                 raise
-            state["works"] = False  # a module the compiler cannot handle stays eager
-            if kind is not None:  # and so do the layers of the same structure (Qwen3.5: its linear-attention layers)
-                _failed_kinds.add(kind)
-            if not _gc["reported"]:
-                _gc["reported"] = True
-                print(f"[starVLA.fast] compile: a layer could not be compiled and runs as before "
-                      f"({type(error).__name__}: {str(error)[:200]})", flush=True)
-            return eager(*args, **kwargs)
-        state["works"] = True
+            out = self.eager(*args, **kwargs)  # an error here (the input's, e.g. a wrong shape) propagates; no record
+            self.works = False  # a module the compiler cannot handle stays eager
+            if self.kind is not None:  # and so do the layers of the same structure (Qwen3.5: linear-attention layers)
+                if not self.failed:
+                    print(f"[starVLA.fast] compile: a layer could not be compiled and runs as before "
+                          f"({type(error).__name__}: {str(error)[:200]})", flush=True)
+                self.failed.add(self.kind)
+            return out
+        self.works = True
         if not _gc["frozen"]:
             _freeze_compiler_objects()
         return out
 
-    return call
+
+def _compiled_for_training(eager, dynamic, options=None, failed=None):
+    return _CompiledForTraining(eager, dynamic, options, failed)
 
 
 def _kind(method):
@@ -81,27 +140,47 @@ def _kind(method):
 
 def _compile_forwards(layers, dynamic, options=None):
     _raise_cache_limits(len(layers))
+    failed = set()
     for layer in layers:
-        layer.forward = _compiled_for_training(layer.forward, dynamic, options)
+        _owned.install(layer, "forward", _compiled_for_training(layer.forward, dynamic, options, failed))
 
 
-def compile_method(owner, name, variants, dynamic=True):
+def uncompile(owner, name):
+    """Undo `_compile_forwards` / `compile_method` for `owner.<name>`; True if there was something to undo."""
+    current = vars(owner).get(name)
+    if not isinstance(current, _CompiledForTraining):
+        return False
+    if current.fixed is not None:  # a callable that was on the instance before
+        vars(owner)[name] = current.fixed
+    else:
+        del vars(owner)[name]
+    return True
+
+
+def compile_method(owner, name, variants, dynamic=True, options=RANDOM_OPTIONS):
     """Compile `owner.<name>` for training calls: a method that Dynamo specialises on a Python argument (a layer
     index), `variants` times."""
     _raise_cache_limits(variants)
-    setattr(owner, name, _compiled_for_training(getattr(owner, name), dynamic))
+    _owned.install(owner, name, _compiled_for_training(getattr(owner, name), dynamic, options))
 
 
 def _freeze_compiler_objects():
     """Compiling leaves millions of long-lived Python objects behind (FX graphs, guards, the symbolic-shape
     environment). Every full garbage collection then walks all of them: 1-2 s pauses in single training steps,
     at fixed step numbers. Once the graphs exist (a few steps in; forward and backward are both compiled within the
-    first step), move everything allocated so far to the permanent generation, which the collector does not scan."""
+    first step), move everything allocated so far to the permanent generation, which the collector does not scan.
+
+    Process-wide, once: everything alive at that moment, the model included, is never collected afterwards. A process
+    that trains one model does not notice; one that deletes a compiled model to build another keeps the first in
+    memory unless it calls gc.unfreeze() (the log line says so)."""
     _gc["calls"] += 1
-    if _gc["calls"] >= _FREEZE_AFTER_STEPS * _gc["layers"]:
+    if _gc["calls"] >= _FREEZE_AFTER_STEPS * max(_gc["layers"], 1):
         gc.collect()
         gc.freeze()
         _gc["frozen"] = True
+        print("[starVLA.fast] compile: gc.freeze() moved the objects alive now (the compiler's and the model's) out of "
+              "the garbage collector's reach, against its pauses; a model deleted later stays in memory until "
+              "gc.unfreeze() is called", flush=True)
 
 
 def _modules(vlm, path):
@@ -128,7 +207,7 @@ def _apply(vlm, paths, dynamic=True, prepare=None):
     if attention_implementation(owner, getattr(vlm, "model", None)) == "flash_attention_2":
         return False
     if not getattr(layers, "_starvla_compiled", False):
-        _compile_forwards(layers, dynamic)
+        _compile_forwards(layers, dynamic, RANDOM_OPTIONS)
         _no_training_cache(owner)
         if prepare is not None:
             prepare(layers, owner, path, vlm)
@@ -154,15 +233,37 @@ def _no_training_cache(model):
             or "use_cache" not in inspect.signature(model.forward).parameters or \
             getattr(model.forward, "_starvla_no_cache", False):
         return
-    forward = model.forward
+    _owned.install(model, "forward", _NoTrainingCache(model))
 
-    def no_cache(*args, **kwargs):
+
+class _OnInstance(_owned.Owned):
+    """A module's `forward`, replaced on the instance by a module-level object that holds the module (not a closure
+    over it or over its bound forward): a deep copy of the module gets one that calls the copy, and the module stays
+    picklable."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.replaced = vars(owner).get("forward")  # a forward someone else had set on the instance, if any
+
+    def original(self, *args, **kwargs):
+        if self.replaced is not None:
+            return self.replaced(*args, **kwargs)
+        return type(self.owner).forward(self.owner, *args, **kwargs)
+
+    @property
+    def __signature__(self):  # generate() inspects the forward's parameters to decide which inputs to build
+        return inspect.signature(
+            self.replaced if self.replaced is not None else type(self.owner).forward.__get__(self.owner)
+        )
+
+
+class _NoTrainingCache(_OnInstance):
+    _starvla_no_cache = True
+
+    def __call__(self, *args, **kwargs):
         if torch.is_grad_enabled() and kwargs.get("cache") is None and kwargs.get("past_key_values") is None:
             kwargs["use_cache"] = False  # the multimodal model passes its config default (True) explicitly
-        return forward(*args, **kwargs)
-
-    no_cache._starvla_no_cache = True
-    model.forward = no_cache
+        return self.original(*args, **kwargs)
 
 
 def _linear_attention(vlm):
@@ -194,7 +295,15 @@ _LM_PATHS = ("model.model.language_model.layers", "model.language_model.model.la
              "model.language_model.model.encoder.layers")  # Florence-2: starVLA runs the encoder only
 
 
-_explicit = {"depth": 0}
+class _Explicit(threading.local):
+    """Training forwards of compiled language models in progress in this thread (the mask builder below is called
+    by transformers without the model, so this is how it knows; per thread, so a forward in another thread, of
+    another model, is not affected)."""
+
+    depth = 0
+
+
+_explicit = _Explicit()
 
 
 def _causal_mask_for_none(layers, owner, path, vlm=None):
@@ -217,23 +326,26 @@ def _causal_mask_for_none(layers, owner, path, vlm=None):
     original = masking_utils._ignore_causal_mask_sdpa
     if not getattr(original, "_starvla_explicit_mask", False):
         def ignore_causal_mask_sdpa(*args, **kwargs):
-            return False if _explicit["depth"] else original(*args, **kwargs)
+            return False if _explicit.depth else original(*args, **kwargs)
 
         ignore_causal_mask_sdpa._starvla_explicit_mask = True
         masking_utils._ignore_causal_mask_sdpa = ignore_causal_mask_sdpa
-    forward = owner.forward
+    _owned.install(owner, "forward", _ExplicitMask(owner))
 
-    def explicit_mask(*args, **kwargs):
+
+class _ExplicitMask(_OnInstance):
+    """The interface's model: during its training forwards transformers' mask builder may not skip the causal mask."""
+
+    _starvla_explicit_mask = True
+
+    def __call__(self, *args, **kwargs):
         if not torch.is_grad_enabled():
-            return forward(*args, **kwargs)
-        _explicit["depth"] += 1
+            return self.original(*args, **kwargs)
+        _explicit.depth += 1
         try:
-            return forward(*args, **kwargs)
+            return self.original(*args, **kwargs)
         finally:
-            _explicit["depth"] -= 1
-
-    explicit_mask._starvla_explicit_mask = True
-    owner.forward = explicit_mask
+            _explicit.depth -= 1
 
 
 def apply_vision(vlm):
