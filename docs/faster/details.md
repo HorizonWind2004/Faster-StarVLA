@@ -41,19 +41,19 @@ contains a switch or a line of it. A fast path is a module with `apply(target) -
 | `vision_attn` | exact | vision tower | one batched attention call per layer instead of one call per image with a host synchronization in every layer; Qwen2-VL / Qwen2.5-VL / Qwen3-VL vision towers with SDPA attention, for the image shapes where a probe on the running GPU shows the batched call is bitwise identical |
 | `vision_pos` | exact | vision tower | position tables built once per grid size instead of in every forward; Qwen2-VL / Qwen2.5-VL / Qwen3-VL vision towers |
 | `attn_mask` | exact | language model | the causal + padding mask from two broadcasted tensor ops instead of four nested `torch.vmap` calls; any backbone whose transformers model builds its mask with `masking_utils` (Qwen, Gemma, Llama, Phi families), with SDPA attention |
-| `hidden_only` | exact | language model | the unused vocabulary logits are not computed; any backbone with an LM head, in calls that ask for hidden states without labels. Such a call returns the model's output wrapped in an object that computes `logits` when they are read: every field has the upstream value, but the object is not a transformers `ModelOutput` (no `to_tuple()`, no `isinstance`) |
+| `hidden_only` | exact | language model | the unused vocabulary logits are not computed; any backbone with an LM head, in calls that ask for hidden states without labels. Such a call returns the model's output wrapped in an object that computes `logits` when they are read: every field has the upstream value, and keys, indices, slices and `to_tuple()` follow the upstream order (`outputs[0]` is the logits), but the object is not a transformers `ModelOutput` (no `isinstance`). The logits are computed in the forward's autocast / gradient / inference mode; reading them after the head's weights changed raises an error. The first such call of a model runs the default forward and decides whether its logits are the head's output, unchanged |
 | `allreduce` | exact | optimizer step | gradient buckets all-reduced in place; any framework trained with DeepSpeed ZeRO-2 on one or two GPUs with bf16 or fp32 gradients. Bitwise identical there except for gradient values below 2.4e-38 in magnitude, whose halves round; with more GPUs or fp16 gradients the path leaves DeepSpeed as it is |
 | `sdpa` | all | whole backbone | a backbone loaded with flash-attention (or with eager attention only because a sub-model has no SDPA: Gemma 4) is switched to PyTorch's scaled-dot-product attention, the same attention from another kernel, which the SDPA paths and the compiled layers need. A vision tower that off flash-attention would run one attention call per image slice or window, and that `vision_attn` does not batch (MiniCPM-V 4.6), keeps flash-attention |
 | `vision_attn_relaxed` | all | vision tower | the batched vision attention for every uniform image shape (last-bit differences) |
 | `compile_vision`, `compile_lm` | all | vision tower, language model | the vision blocks and decoder layers compiled with Inductor for training calls, with `gc.freeze()` against the garbage-collector pauses that compilation causes; backbones with `model.visual.blocks` / `model.language_model.layers` (the Qwen-VL families) and the corresponding places of other Hugging Face multimodal wrappers, with SDPA attention; a layer the compiler cannot handle stays eager |
 | `compile_world_model` | all | world model | the transformer blocks of a video world-model backbone (Wan, Cosmos-Predict2) compiled with Inductor for training calls |
-| `text_longest` | all | world model | Wan: the 4.7 B UMT5 text encoder on the batch's longest instruction instead of 512 padded tokens (upstream zeroes the positions past the instruction afterwards); only while the encoder has no active dropout: evaluation and inference. In training upstream keeps UMT5's dropout on, and the path leaves the encoding as it is |
+| `text_longest` | all | world model | Wan: the 4.7 B UMT5 text encoder on the batch's longest instruction instead of 512 padded tokens (upstream zeroes the positions past the instruction afterwards); only while no module of the encoder is in training mode: evaluation and inference. In training upstream keeps UMT5's dropout on, and the path leaves the encoding as it is (and says so once in the log) |
 | `frozen_no_grad` | all | optimizer | Wan: the UMT5 text encoder and the VAE (6.5 B parameters) run under `torch.no_grad` only but are left trainable upstream, so ZeRO-2 keeps fp32 copies and Adam moments for them and updates them with zero gradients, which leaves them bitwise unchanged; they are frozen before the optimizer is built. Applies only when every call into them is under `no_grad` and lr × weight decay rounds away in fp32; the clipping norm differs in rounding, and optimizer checkpoints are not interchangeable with runs without it |
-| `condition_once` | all | action head | action heads built on starVLA's cross-attention DiT (GR00T, layer-wise flow matching, discrete diffusion heads): conditioning that the framework repeated for several noise levels is projected once per sample |
+| `condition_once` | all | action head | action heads built on starVLA's cross-attention DiT (GR00T, layer-wise flow matching, discrete diffusion heads): conditioning that the framework repeated for several noise levels is projected once per sample. The framework states the repetition where it makes it (`condition_once.repeat_condition`, used by the 12 DiT-head frameworks); nothing is inferred from values |
 | `compile_head` | all | action head | the blocks of the action head (the DiT heads of GR00T, the layer-wise flow-matching and discrete-diffusion heads, LangForce, QwenDual; the adapter head's residual blocks) compiled with Inductor, with eager's random draws for dropout |
 | `openpi_one_pass` | all | vision tower | PI0 / PI05: the camera views of a batch go through SigLIP in one call instead of one call per view |
 | `unused_views` | all | vision tower | PI0 / PI05: a camera view that no sample of the batch has is left out instead of being encoded as a black image |
-| `openpi_compile` | all | whole backbone | PI0 / PI05: the SigLIP layers and the joint PaliGemma / action-expert layers compiled with Inductor for training calls |
+| `openpi_compile` | all | whole backbone | PI0 / PI05: the SigLIP layers and the joint PaliGemma / action-expert layers compiled with Inductor for training calls; under DeepSpeed only (the compiled layer gives zero gradients where eager gives None, which DeepSpeed's optimizer treats alike and torch's AdamW does not) |
 | `adamw_compiled` | all | optimizer step | every framework trained with DeepSpeed ZeRO-2 and torch's fused AdamW: the update of each rank's flat partition as one compiled kernel (torch's fused kernel took 104.9 ms on a 2.25-billion element partition on B300, the compiled one 9.4 ms) |
 | `tf32` | max | action head | TF32 for fp32 matrix products, which is what the fp32 action heads spend their time on. A precision setting, so not part of `all` |
 | `openpi_sdpa` | max | whole backbone | PI0 / PI05: fused scaled-dot-product attention in the SigLIP tower and the joint PaliGemma / action-expert layers instead of matmul, fp32 softmax, matmul; the softmax then runs in bf16 |
@@ -63,6 +63,48 @@ contains a switch or a line of it. A fast path is a module with `apply(target) -
 
 "By name" paths are in no level; select them explicitly (`STARVLA_FAST=all,unit_clip`). The first release's per-path
 variables (`STARVLA_PREP_IN_WORKERS=1` and so on) are still honoured.
+
+### When a path is not applicable
+
+A path that does not fit says so in the `[starVLA.fast]` log: when it is installed (`not applicable here: ...`), or,
+for a condition that can change after installation, once when it first declines at run time. A path that declines
+runs upstream's code for that call. What each one checks, and how it behaves with gradient checkpointing, dropout,
+flash-attention, DeepSpeed ZeRO-3, copies and threads. "Copies" means `copy.deepcopy`, pickling and `copy.copy`:
+every path that replaces a method on one instance does so with an object that holds that instance, and a copy of
+the instance (deep or shallow) gets its own.
+
+| Path | Level | Not applicable (upstream code runs) | Copies, pickling, threads |
+|---|---|---|---|
+| `worker_prep`, `worker_prep_framework`, `video_prep`, `worker_examples` | exact | a backbone / framework whose input construction the workers cannot reproduce (probed when installed); a batch that is not the objects the workers saw (inference, an edited batch); a DataLoader for another model; less than 4 GiB free in `/dev/shm` | the workers are processes (fork or spawn) |
+| `attn_mask` | exact | attention other than SDPA (flash-attention, eager); a transformers version whose builder disagrees with the direct one on the probe batches | process-wide registry entry, the same mask by construction |
+| `hidden_only` | exact | no `lm_head`; a call with labels, without `output_hidden_states=True`, with `return_dict=False` (argument or config) or `logits_to_keep > 0`; a wrapper whose logits are not its head's output, unchanged (decided on the first such call, which runs the default forward unchanged; reported) | per model instance; per-thread call state; an output pickled or copied carries its logits |
+| `vision_attn`, `vision_attn_relaxed` | exact / all | a vision tower that is not Qwen2-VL / Qwen2.5-VL / Qwen3-VL / Qwen3.5; flash-attention or eager attention; images of different sizes in one forward; a layout the probe does not show bitwise identical for the current SDPA kernel settings (exact); vision attention dropout in training (exact; reported); **gradient checkpointing of the vision blocks** (transformers' flag, checked in every forward, and any non-reentrant checkpoint seen in eager attention calls; reported) | per vision model instance (another model's selection is not affected); the layout is per thread and per forward |
+| `vision_pos` | exact | another vision tower; the tables are rebuilt when the rotary buffer is replaced or changed in place (dtype round trip, `.to()`) and are keyed on the patch / merge / window sizes | transformers 4: per vision model instance; transformers 5: memoized `vision_utils` helpers for the process (pure functions of their arguments) |
+| `allreduce`, `unit_clip`, `grad_cast`, `reduce_to_owner` | exact | an engine whose optimizer lacks the DeepSpeed ZeRO-2 methods they patch; `allreduce`: more than two ranks, or fp16; `grad_cast`: CPU offload | per engine; a copy of the optimizer flattens with its own `flatten` |
+| `sdpa` | all | a backbone that is not on flash-attention (or on eager only because a sub-model lacks SDPA) | per model |
+| `compile_lm`, `compile_vision`, `compile_world_model`, `compile_head` | all | flash-attention layers (Dynamo cannot trace the extension); a language model with linear-attention layers (Qwen3.5); a per-chunk vision tower (MiniCPM-V 4.6 off flash-attention); calls without gradients run eager; a layer the compiler cannot handle runs eager (only on the compiler's own errors, per model; reported). Dropout draws eager's masks (`fallback_random`) | copies compile their own on their first training call; the replaced forwards keep their signatures; `gc.freeze()` (once per process, after a few training steps) keeps every object alive at that moment, a model deleted later included, until `gc.unfreeze()` (reported) |
+| `text_longest` | all | not Wan's upstream `_encode_text`; **any module of the text encoder in training mode** (reported once) | a copy encodes with its own text encoder |
+| `frozen_no_grad` | all | a sub-model that also runs with gradients, or a learning rate x weight decay large enough to move a weight | the guard reads the module it runs for (a copy's own training flag) |
+| `condition_once` | all | a framework that does not mark its repeated conditioning (`marks_repeated_condition`); conditioning that is not marked, or no longer the marked tensor's graph node and storage (changed in place, `detach_()`, `requires_grad_()`, `.data =`, `set_()`, a gradient hook or `retain_grad()`; reported once in training). Equal values never merge independent rows | per DiT instance; the mark travels with each call's tensor (threads, checkpoint recomputation) |
+| `openpi_one_pass`, `unused_views` | all | not PI0 / PI05; views of different shapes or a single view (one pass); every view used (unused views) | concurrent calls on one framework each get their own views (nothing is set on the model during a call) |
+| `openpi_compile` | all | not PI0 / PI05; **no DeepSpeed**: `STARVLA_DISABLE_DEEPSPEED=1` when the framework hook runs, or an engine hook given a non-DeepSpeed engine (the compiled layers are removed then; reported) | as the compile paths |
+| `adamw_compiled` | all | not a fused torch AdamW on CUDA fp32 parameters | replaces torch's fused AdamW function for the process |
+| `tf32` | max | no CUDA | process-wide precision setting |
+| `openpi_sdpa` | max | not PI0 / PI05 | per attention module of the selecting framework (threads, recomputation and other models unaffected) |
+
+DeepSpeed ZeRO-3: the exact backbone paths are tested against a CPU simulation of its parameter partitioning
+(`tests/test_fast_paths.py`); the other paths were not tested under ZeRO-3.
+
+Not supported, and failing with an error that names the path rather than giving another result:
+- reading `logits` of a `hidden_only` output after the head's weights were updated in place, replaced or converted
+  (they were not computed in the forward; read them before the update, or leave `hidden_only` out);
+- a model whose forward starts post-processing its logits after its first hidden-states-only call (a changed
+  config such as Gemma 2's soft-capping set later): `hidden_only` decided on the first call.
+
+Not supported, documented: a custom training loop that steps a torch optimizer without calling the trainer's engine
+hook (`fast.accelerate_engine`) and without `STARVLA_DISABLE_DEEPSPEED=1`, with `openpi_compile` (zero instead of
+None gradients for the prefix stream's last layer); a whole model pickled with class-level paths (`vision_attn`,
+`vision_pos`) and loaded in a fresh process runs without them until the backbone hook runs there.
 
 ## Other frameworks and backbones
 

@@ -364,3 +364,40 @@ The pinned environment has transformers 4.57.0 (upstream's pin), which has no Qw
   eager; `sdpa` now switches only the sub-models that support it); MiniCPM-RobotManip needs 10-D EE6D data (distances
   on synthetic samples only); Florence-2's interface takes one view (distances only); the transformers 5 venv needed the
   distutils shim for DeepSpeed (Qwen3.5 + GR00T timings rerun in 73276).
+
+## Review: 15 defects from an independent CPU review, fixed (5 Dec)
+
+An independent reviewer (Codex) ran a 221-cell paired configuration matrix on CPU against c3d0016 and confirmed 15
+defects: before the fixes 196 cells passed, 24 failed and 1 failed identically upstream. Their common cause was
+inference instead of being told: `condition_once` merged conditioning rows because their values were equal (and
+zeroed the gradients of independent ones), the vision attention layout lived in thread-local state that a
+gradient-checkpoint recomputation no longer saw, `openpi_sdpa` swapped module globals during a forward, `hidden_only`
+computed deferred logits in whatever context they were read, compiled and OpenPI wrappers closed over the original
+module (deep copies used its weights, pickling failed), and the original validation ran only the default recipe. Each
+fix removes the inference: frameworks state the repetition (`repeat_condition`), vision and OpenPI paths are set per
+model instance or attention module, the deferred head call carries its context, wrappers are module-level objects
+holding their module, every compiled path draws eager's dropout masks (`fallback_random`), and paths that cannot be
+made safe decline and say so (`vision_attn` under gradient checkpointing, `openpi_compile` without DeepSpeed,
+`text_longest` while any encoder module trains). One commit per defect on `fix/codex-review-15`, each with a
+regression test in `tests/test_fast_regressions.py` that fails on c3d0016. After the fixes the same matrix gives 217
+passing cells, 1 upstream failure and 3 failures: PI05 `max` is a PyTorch CPU fp64 compiled-SDPA bug reproduced without
+starVLA, and the two PI0 `openpi_compile` cells compare raw gradient dictionaries as if no DeepSpeed were used (the
+compiled layer's zero gradients versus eager's None; common gradients agree to 2e-7), which is the setting in which the
+path now declines. No timing in these documents was re-measured; speeds of the changed paths need a GPU run.
+
+A second independent review of that branch found the fixes for #2, #3, #6, #10 and #13 incomplete, two of them
+(#4, #11) introducing new defects, and ten more instances of the same pattern: state kept outside the call
+(process-global counters and failure lists, an id-keyed registry, thread-shared mask flags, closures over the
+original object, caches missing part of their key). The second round removes that state where it can: the
+condition_once mark is bound to the tensor's graph node and storage; hidden_only decides on an unchanged first call
+instead of a trial it may rerun (no cache, buffer, hook or random state touched twice, no global random state
+restored), and a pickled output carries its logits; every replaced method is an owner-holding object that deep and
+shallow copies rebind (compile, hidden_only, condition_once, OpenPI, text_longest, the frozen_no_grad guard,
+grad_cast); OpenPI's one-pass embedding hands embed_prefix a per-call stand-in instead of patching the VLM;
+compile failures fall back only on the compiler's own errors and are remembered per model; the explicit-mask flag
+is per thread; the backbone registry is a WeakSet; vision caches are keyed on the vision geometry and on the SDPA
+kernel settings; openpi_compile is removed when the engine hook sees no DeepSpeed engine. What cannot be made
+correct now fails with an error naming the path (deferred logits read after the head changed; a wrapper that starts
+post-processing its logits after its first call); gc.freeze() is kept and says what it keeps. Each item has a
+commit and a regression test in tests/test_fast_regressions.py (30 in all). The 221-cell matrix gives 217 passing
+cells again (the same 3 failures and 1 upstream failure as after the first round). No timing was re-measured.
