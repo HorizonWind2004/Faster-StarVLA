@@ -201,11 +201,15 @@ decisions = {}  # (chunks, length, heads, head_dim, dtype, device, with gradient
 class _VisionForward(threading.local):
     """Chunk layouts of the vision forward in progress in this thread, each (number of chunks, chunk length) or None
     when the chunks differ: `frames` for full attention, `windows` for window attention. Set once per forward of a
-    vision model that has the path (and cleared for the forward of one that does not), restored when it returns."""
+    vision model that has the path (and cleared for the forward of one that does not), restored when it returns.
+    Instance attributes, set per thread in __init__: Dynamo reads a class attribute of a threading.local subclass
+    from the class (None here) even when the thread has set its own, and the compiled vision blocks would then
+    always take the per-chunk path."""
 
-    frames = None
-    windows = None
-    windowed = False
+    def __init__(self):
+        self.frames = None
+        self.windows = None
+        self.windowed = False
 
 
 # The class methods are replaced once per transformers module, for every instance; each instance says whether it has
@@ -667,9 +671,11 @@ _PRECOMPUTED = frozenset(
 
 
 class _LastGrid(threading.local):
-    """The grid tensor last read in this thread, its version counter and its key."""
+    """The grid tensor last read in this thread, its version counter and its key (instance attributes, see
+    _VisionForward)."""
 
-    grid = version = key = None
+    def __init__(self):
+        self.grid = self.version = self.key = None
 
 
 _last_grid = _LastGrid()

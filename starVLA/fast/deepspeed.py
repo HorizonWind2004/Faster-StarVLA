@@ -26,7 +26,8 @@ reduce_to_owner    reduce every gradient bucket to the rank that owns those para
                    rank and discarding the copy on the ranks that do not own it. Measured slower on two ranks.
 """
 import functools
-import types
+
+from starVLA.fast import _dispatch
 
 
 def _zero_optimizer(engine):
@@ -57,67 +58,58 @@ class _Flattened:
 _MISSING = object()
 
 
-def _step_casting_while_flattening(self, closure=None):
-    """DeepSpeedZeroOptimizer.step with self.flatten returning _Flattened. The optimizer's own flatten is read at
-    each step (not captured when the path was installed), so a copy of the optimizer flattens with its own."""
-    flatten, saved = self.flatten, vars(self).get("flatten", _MISSING)
-    self.flatten = functools.partial(_Flattened, flatten)
+def _cast_step(call, optimizer, args, kwargs):
+    """State of DeepSpeedZeroOptimizer.step (see starVLA/fast/_dispatch.py): during the step, self.flatten returns
+    _Flattened. The optimizer's own flatten is read at each step, and what was on the instance is put back, so copies
+    of the optimizer (shallow, deep, pickled) each flatten with their own."""
+    flatten, saved = optimizer.flatten, vars(optimizer).get("flatten", _MISSING)
+    optimizer.flatten = functools.partial(_Flattened, flatten)
     try:
-        return type(self).step(self, closure)
+        return call(*args, **kwargs)
     finally:
         if saved is _MISSING:
-            del self.flatten
+            del optimizer.flatten
         else:
-            self.flatten = saved
-
-
-_step_casting_while_flattening._starvla_cast_while_flattening = True
-
-
-def _cast_while_flattening(zero_optimizer):
-    """DeepSpeedZeroOptimizer.step (0.16.9) calls self.flatten in two places, both followed by .to(dtype of the fp32
-    partition). During step(), self.flatten returns an object whose .to() fills the fp32 buffer directly."""
-    zero_optimizer.step = types.MethodType(_step_casting_while_flattening, zero_optimizer)
+            optimizer.flatten = saved
 
 
 def cast_while_flattening(engine):
+    """DeepSpeedZeroOptimizer.step (0.16.9) calls self.flatten in two places, both followed by .to(dtype of the fp32
+    partition). During step(), self.flatten returns an object whose .to() fills the fp32 buffer directly."""
     optimizer = _zero_optimizer(engine)
     if optimizer is None or not callable(getattr(optimizer, "flatten", None)) or getattr(optimizer, "cpu_offload", False):
         return False
-    if not getattr(optimizer.step, "_starvla_cast_while_flattening", False):
-        _cast_while_flattening(optimizer)
+    if "step" in vars(optimizer):  # set on the instance: the class-level dispatch would not see the calls
+        return False
+    if _dispatch.state(optimizer, "step", "grad_cast") is None:
+        _dispatch.install(optimizer, "step", "grad_cast", _cast_step)
     return True
 
 
-def _skip_unit_clip(zero_optimizer):
-    """DeepSpeedZeroOptimizer.unscale_and_clip_grads (0.16.9): the factor is computed as there; the multiplication
-    is DeepSpeed's own whenever the factor is not exactly 1."""
-    import types
-
+def _unit_clip(call, optimizer, args, kwargs):
+    """State of DeepSpeedZeroOptimizer.unscale_and_clip_grads (0.16.9): the factor is computed as there; the
+    multiplication is DeepSpeed's own whenever the factor is not exactly 1."""
     import torch
 
-    original = type(zero_optimizer).unscale_and_clip_grads
-
-    def unscale_and_clip_grads(self, grad_groups_flat, total_norm):
-        combined_scale = self.loss_scale
-        if self.clip_grad > 0.:
-            clip = ((total_norm / self.loss_scale) + 1e-6) / self.clip_grad
-            clip = torch.clamp(clip, min=1.0)
-            combined_scale = clip * self.loss_scale
-        if float(1. / combined_scale) == 1.0:
-            return
-        original(self, grad_groups_flat, total_norm)
-
-    unscale_and_clip_grads._starvla_skip_unit_clip = True
-    zero_optimizer.unscale_and_clip_grads = types.MethodType(unscale_and_clip_grads, zero_optimizer)
+    total_norm = args[1] if len(args) > 1 else kwargs["total_norm"]
+    combined_scale = optimizer.loss_scale
+    if optimizer.clip_grad > 0.:
+        clip = ((total_norm / optimizer.loss_scale) + 1e-6) / optimizer.clip_grad
+        clip = torch.clamp(clip, min=1.0)
+        combined_scale = clip * optimizer.loss_scale
+    if float(1. / combined_scale) == 1.0:
+        return None
+    return call(*args, **kwargs)
 
 
 def skip_unit_clip(engine):
     optimizer = _zero_optimizer(engine)
     if optimizer is None or not all(hasattr(optimizer, name) for name in ("unscale_and_clip_grads", "loss_scale", "clip_grad")):
         return False
-    if not getattr(optimizer.unscale_and_clip_grads, "_starvla_skip_unit_clip", False):
-        _skip_unit_clip(optimizer)
+    if "unscale_and_clip_grads" in vars(optimizer):
+        return False
+    if _dispatch.state(optimizer, "unscale_and_clip_grads", "unit_clip") is None:
+        _dispatch.install(optimizer, "unscale_and_clip_grads", "unit_clip", _unit_clip)
     return True
 
 

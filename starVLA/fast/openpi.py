@@ -29,12 +29,11 @@ openpi_compile: Inductor compiles the SigLIP encoder layers and the framework's 
 layer index) for training calls, as compile_lm / compile_vision do for the Qwen backbones. Same operations, fused
 kernels: results differ in rounding. Under DeepSpeed only (see compile_layers).
 """
-import inspect
 import os
-import types
+import threading
 
 import torch
-from starVLA.fast import _owned
+from starVLA.fast import _dispatch
 
 # ---------------------------------------------------------------------------------------------- worker_examples
 # The implementation is `prepare_examples_in_workers` in starVLA/dataloader/worker_prep.py (described there); these
@@ -57,110 +56,84 @@ def collate(cfg, collate_fn):
 # ---------------------------------------------------------------------------------------------- openpi_one_pass
 
 
-class _EmbedPrefix(_owned.Owned):
-    """The framework's `embed_prefix`, replaced on the instance by a module-level object that holds the framework (not
-    a closure over it, its bound method or its VLM): a deep copy of the framework gets one that calls the copy's
-    method and the copy's VLM, and the framework stays picklable."""
+class _Views(threading.local):
+    """The views embedded together for the embed_prefix call in progress in this thread: (VLM, {id(view): its
+    embedding}) entries, innermost call last. Read by the VLM's embed_image during that call only."""
 
-    def __init__(self, owner):
-        self.owner = owner
-        self.replaced = vars(owner).get("embed_prefix")  # set on the instance before (the other path), if any
-
-    def original(self, *args, **kwargs):
-        if self.replaced is not None:
-            return self.replaced(*args, **kwargs)
-        return type(self.owner).embed_prefix(self.owner, *args, **kwargs)
-
-    @property
-    def __signature__(self):
-        return inspect.signature(
-            self.replaced if self.replaced is not None else type(self.owner).embed_prefix.__get__(self.owner)
-        )
+    def __init__(self):
+        self.stack = []
 
 
-def _installed(framework, marker):
-    """Is a path with this marker among the embed_prefix replacements of this framework?"""
-    function = vars(framework).get("embed_prefix")
-    while function is not None:
-        if getattr(function, marker, False):
-            return True
-        function = getattr(function, "replaced", None)
-    return False
+_views = _Views()
 
 
-class _EmbeddedViews:
-    """The framework's VLM, with embed_image answering from the views embedded together (by object identity of
-    the view tensors of this call); everything else is the VLM's own."""
-
-    def __init__(self, vlm, embedded):
-        self._vlm, self._embedded = vlm, embedded
-
-    def embed_image(self, image):
-        return self._embedded[id(image)]
-
-    def __getattr__(self, name):
-        return getattr(self._vlm, name)
-
-
-class _WithVLM:
-    """The framework as embed_prefix sees it during one call: its own attributes, with `vlm` replaced for this call
-    only. Nothing on the framework or its VLM is changed, so concurrent calls do not see each other's views."""
-
-    def __init__(self, owner, vlm):
-        self._owner, self.vlm = owner, vlm
-
-    def __getattr__(self, name):
-        return getattr(self._owner, name)
+def _together(call, framework, args, kwargs):
+    """State of the framework's embed_prefix (see starVLA/fast/_dispatch.py): the views of the call go through the
+    vision tower in one call; embed_prefix (the framework's own, unchanged) then gets each view's part from the VLM's
+    embed_image. Nothing is set on the framework or the VLM: concurrent calls, copies and replicas each use their own.
+    Calls it cannot serve that way (a single view, views of different shapes, an embed_image set on the VLM instance)
+    run as before, without embedding anything first."""
+    vlm = getattr(framework, "vlm", None)
+    if (kwargs or len(args) != 4 or vlm is None or "embed_image" in vars(vlm)
+            or _dispatch.state(vlm, "embed_image", "one_pass") is None):
+        return call(*args, **kwargs)
+    images, img_masks, lang_tokens, lang_masks = args
+    images = list(images)
+    if len(images) < 2 or any(image.shape != images[0].shape for image in images):
+        return call(images, img_masks, lang_tokens, lang_masks)
+    together = vlm.embed_image(torch.cat(images)).split(images[0].shape[0])
+    _views.stack.append((vlm, {id(image): part for image, part in zip(images, together)}))
+    try:
+        return call(images, img_masks, lang_tokens, lang_masks)
+    finally:
+        _views.stack.pop()
 
 
-class _ViewsTogether(_EmbedPrefix):
-    _starvla_one_pass = True
+def _from_views(call, vlm, args, kwargs):
+    """State of the VLM's embed_image: a view the embed_prefix call in progress (this thread, this VLM) embedded
+    already is answered from there; anything else is embedded as before."""
+    if _views.stack and len(args) == 1 and not kwargs:
+        owner, embedded = _views.stack[-1]
+        if owner is vlm and id(args[0]) in embedded:
+            return embedded[id(args[0])]
+    return call(*args, **kwargs)
 
-    def __call__(self, images, img_masks, lang_tokens, lang_masks):
-        images = list(images)
-        if len(images) < 2 or any(image.shape != images[0].shape for image in images):
-            return self.original(images, img_masks, lang_tokens, lang_masks)
-        vlm = self.owner.vlm
-        together = vlm.embed_image(torch.cat(images)).split(images[0].shape[0])
-        stand_in = _WithVLM(self.owner, _EmbeddedViews(vlm, {id(image): part for image, part in zip(images, together)}))
-        if self.replaced is None:
-            embed_prefix = types.MethodType(type(self.owner).embed_prefix, stand_in)
-        else:  # a replacement set before: the same one, bound to the stand-in (a method of the framework, or ours)
-            embed_prefix = _owned.rebind(self.replaced, self.owner, stand_in)
-            if embed_prefix is self.replaced:  # something else: it cannot be given the stand-in; view by view
-                return self.original(images, img_masks, lang_tokens, lang_masks)
-        return embed_prefix(images, img_masks, lang_tokens, lang_masks)
+
+def _class_method(framework, name):
+    """True if `name` is the framework's class method (not something set on the instance, which the class-level
+    dispatch would not see)."""
+    return callable(getattr(framework, name, None)) and name not in vars(framework)
 
 
 def one_pass(framework):
-    embed_prefix = getattr(framework, "embed_prefix", None)
     vlm = getattr(framework, "vlm", None)
-    if not callable(embed_prefix) or not callable(getattr(vlm, "embed_image", None)):
+    if not _class_method(framework, "embed_prefix") or vlm is None or not _class_method(vlm, "embed_image"):
         return False
-    if not _installed(framework, "_starvla_one_pass"):
-        _owned.install(framework, "embed_prefix", _ViewsTogether(framework))
+    _dispatch.install(vlm, "embed_image", "one_pass", _from_views)
+    if _dispatch.state(framework, "embed_prefix", "one_pass") is None:
+        _dispatch.install(framework, "embed_prefix", "one_pass", _together)
     return True
 
 
 # ---------------------------------------------------------------------------------------------- unused_views
 
 
-class _UsedViews(_EmbedPrefix):
-    _starvla_unused_views = True
-
-    def __call__(self, images, img_masks, lang_tokens, lang_masks):
-        used = [index for index, mask in enumerate(img_masks) if bool(mask.any())]
-        if len(used) < len(img_masks):
-            images, img_masks = [images[index] for index in used], [img_masks[index] for index in used]
-        return self.original(images, img_masks, lang_tokens, lang_masks)
+def _used(call, framework, args, kwargs):
+    """State of the framework's embed_prefix: views that no sample of the batch has are left out."""
+    if kwargs or len(args) != 4:
+        return call(*args, **kwargs)
+    images, img_masks, lang_tokens, lang_masks = args
+    used = [index for index, mask in enumerate(img_masks) if bool(mask.any())]
+    if len(used) < len(img_masks):
+        images, img_masks = [images[index] for index in used], [img_masks[index] for index in used]
+    return call(images, img_masks, lang_tokens, lang_masks)
 
 
 def unused_views(framework):
-    embed_prefix = getattr(framework, "embed_prefix", None)
-    if not callable(embed_prefix) or not hasattr(framework, "image_keys"):
+    if not _class_method(framework, "embed_prefix") or not hasattr(framework, "image_keys"):
         return False
-    if not _installed(framework, "_starvla_unused_views"):
-        _owned.install(framework, "embed_prefix", _UsedViews(framework))
+    if _dispatch.state(framework, "embed_prefix", "unused_views") is None:
+        _dispatch.install(framework, "embed_prefix", "unused_views", _used)
     return True
 
 
@@ -224,54 +197,65 @@ def use_sdpa(framework):
 
 
 def compile_layers(framework):
-    """Not without DeepSpeed (STARVLA_DISABLE_DEEPSPEED=1: the trainer steps a torch AdamW). The compiled joint layer
-    returns a zero gradient where eager autograd returns None (the prefix stream's last MLP, norm and output
-    projection, which the loss does not reach). DeepSpeed's ZeRO optimizers turn a None gradient into zeros
-    themselves, so under DeepSpeed the update is the same; torch's AdamW skips a parameter whose gradient is None and
-    applies weight decay to one whose gradient is zero, so there the update would differ."""
+    """The compiled joint layer returns a zero gradient where eager autograd returns None (the prefix stream's last
+    MLP, norm and output projection, which the loss does not reach). DeepSpeed's ZeRO optimizers turn a None gradient
+    into zeros themselves, so under DeepSpeed the update is the same; torch's AdamW skips a parameter whose gradient is
+    None and applies weight decay to one whose gradient is zero, so there the update would differ.
+
+    So the compiled layers are installed but stay eager until the trainer's engine hook (fast.accelerate_engine, called
+    by every starVLA trainer before its first step) has seen a DeepSpeed engine. A training loop that steps a torch
+    optimizer, or does not call the hook, keeps the eager layers (and is told so once). Not applicable at all with
+    STARVLA_DISABLE_DEEPSPEED=1."""
     joint = getattr(framework, "forward_shared_gemma_layer", None)
     language_model = getattr(getattr(framework, "vlm", None), "language_model", None)
     if not callable(joint) or not hasattr(language_model, "layers"):
         return False
+    if not _class_method(framework, "forward_shared_gemma_layer"):  # set on the instance: the dispatch would not see it
+        return False
     if os.environ.get("STARVLA_DISABLE_DEEPSPEED") == "1":
         _remove(framework, "STARVLA_DISABLE_DEEPSPEED=1")
         return False
-    if getattr(framework, "_starvla_openpi_compiled", False):
+    if getattr(framework, "_starvla_openpi_gate", None) is not None:
         return True
     from starVLA.fast import compile as regional
 
+    gate = regional.Gate("openpi_compile", "waits for the trainer's DeepSpeed engine (fast.accelerate_engine): with "
+                         "another optimizer its zero gradients would be decayed where eager gives None")
     vision_model = getattr(getattr(framework.vlm, "vision_tower", None), "vision_model", None)
     vision_layers = getattr(getattr(vision_model, "encoder", None), "layers", None)
     if vision_layers is not None and len(vision_layers):
-        regional._compile_forwards(vision_layers, dynamic=True, options=regional.RANDOM_OPTIONS)
-    regional.compile_method(framework, "forward_shared_gemma_layer", variants=len(language_model.layers))
-    framework._starvla_openpi_compiled = True
+        regional._compile_forwards(vision_layers, dynamic=True, options=regional.RANDOM_OPTIONS, gate=gate)
+    regional.compile_method(framework, "forward_shared_gemma_layer", variants=len(language_model.layers), gate=gate)
+    framework._starvla_openpi_gate = gate
     return True
 
 
 def _remove(framework, why):
-    """Leave (or put back) the framework's layers eager: the compiled joint layer gives zero gradients where eager
-    gives None, which torch's AdamW treats differently from DeepSpeed's optimizers."""
+    """Leave (or put back) the framework's layers eager."""
     from starVLA.fast import compile as regional
 
     removed = regional.uncompile(framework, "forward_shared_gemma_layer")
     vision_model = getattr(getattr(getattr(framework, "vlm", None), "vision_tower", None), "vision_model", None)
     for layer in getattr(getattr(vision_model, "encoder", None), "layers", None) or ():
         removed = regional.uncompile(layer, "forward") or removed
-    vars(framework).pop("_starvla_openpi_compiled", None)
+    vars(framework).pop("_starvla_openpi_gate", None)
     print(f"[starVLA.fast] openpi_compile: not applicable without DeepSpeed ({why}): compiled layers give zero "
           f"gradients where eager gives None, which torch's AdamW treats differently"
           f"{'; the compiled layers installed before are removed' if removed else ''}", flush=True)
 
 
 def require_deepspeed(engine):
-    """Engine hook, run for every engine whatever STARVLA_FAST selects: a model that the trainer does not step with
-    DeepSpeed (a torch optimizer, e.g. STARVLA_DISABLE_DEEPSPEED=1 set after the model was built) loses
-    openpi_compile here, before its first step."""
-    if type(engine).__module__.split(".")[0] == "deepspeed":
-        return
+    """Engine hook, run for every engine whatever STARVLA_FAST selects: openpi_compile's layers start compiling once a
+    DeepSpeed engine steps the model, and are removed when another engine does."""
+    deepspeed = type(engine).__module__.split(".")[0] == "deepspeed"
     model = getattr(engine, "module", engine)
-    if isinstance(model, torch.nn.Module):
-        for module in model.modules():
-            if getattr(module, "_starvla_openpi_compiled", False):
-                _remove(module, f"the trainer steps a {type(engine).__name__}, not a DeepSpeed engine")
+    if not isinstance(model, torch.nn.Module):
+        return
+    for module in model.modules():
+        gate = getattr(module, "_starvla_openpi_gate", None)
+        if gate is None:
+            continue
+        if deepspeed:
+            gate.open = True
+        else:
+            _remove(module, f"the trainer steps a {type(engine).__name__}, not a DeepSpeed engine")

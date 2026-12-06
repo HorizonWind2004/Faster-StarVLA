@@ -53,6 +53,7 @@ def masked_l1_loss(prediction: torch.Tensor, target: torch.Tensor, mask: torch.T
     return (error * valid).sum() / denominator
 
 from starVLA.model.framework.base_framework import baseframework
+from starVLA.fast import hidden_only
 from starVLA.model.framework.share_tools import add_discretized_state_to_instruction, merge_framework_config
 from starVLA.model.modules.action_model.MLP_ActionHeader import get_action_model
 from starVLA.model.modules.vlm import get_vlm_model
@@ -200,6 +201,7 @@ class Qwenvl_OFT(baseframework):
                 **qwen_inputs,
                 output_attentions=False,
                 output_hidden_states=True,
+                **hidden_only.no_logits(self.qwen_vl_interface),  # reads hidden states only
                 return_dict=True,
             )
             # last_hidden_state: [B, seq_len, H]
@@ -249,7 +251,8 @@ class Qwenvl_OFT(baseframework):
         qwen_inputs = self.qwen_vl_interface.merge_prepared(parts)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             last_hidden = self.qwen_vl_interface(
-                **qwen_inputs, output_attentions=False, output_hidden_states=True, return_dict=True
+                **qwen_inputs, output_attentions=False, output_hidden_states=True, return_dict=True,
+                **hidden_only.no_logits(self.qwen_vl_interface),  # reads hidden states only
             ).hidden_states[-1]
         with torch.autocast("cuda", dtype=torch.float32):
             action_queries = self._gather_action_token_embeddings(
@@ -312,6 +315,7 @@ class Qwenvl_OFT(baseframework):
                 **qwen_inputs,
                 output_attentions=False,
                 output_hidden_states=True,
+                **hidden_only.no_logits(self.qwen_vl_interface),  # reads hidden states only
                 return_dict=True,
             )
             # last_hidden_state: [B, seq_len, H]

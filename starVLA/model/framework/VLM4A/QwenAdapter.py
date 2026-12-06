@@ -25,6 +25,7 @@ logger = initialize_overwatch(__name__)
 IGNORE_INDEX = -100
 
 from starVLA.model.framework.base_framework import baseframework
+from starVLA.fast import hidden_only
 from starVLA.model.framework.share_tools import merge_framework_config
 from starVLA.model.modules.action_model.VLA_AdapterHeader import VLA_Adapter_L1RegressionActionHead, get_action_model
 from starVLA.model.modules.vlm import get_vlm_model
@@ -253,6 +254,7 @@ class Qwen_Adapter(baseframework):
                     **qwen_inputs,
                     output_attentions=False,
                     output_hidden_states=True,
+                    **hidden_only.no_logits(self.qwen_vl_interface),  # reads hidden states only
                     return_dict=True,
                 )
         finally:
@@ -445,6 +447,7 @@ class Qwen_Adapter(baseframework):
                     **qwen_inputs,
                     output_attentions=False,
                     output_hidden_states=True,
+                    **hidden_only.no_logits(self.qwen_vl_interface),  # reads hidden states only
                     return_dict=True,
                 )
         finally:

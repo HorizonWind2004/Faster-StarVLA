@@ -105,9 +105,9 @@ def _vision_attention_calls(model, inputs):
     return calls[0]
 
 
-def _run(model, inputs):
+def _run(model, inputs, **extra):
     model.zero_grad()
-    outputs = model(**inputs, output_attentions=False, output_hidden_states=True, return_dict=True)
+    outputs = model(**inputs, output_attentions=False, output_hidden_states=True, return_dict=True, **extra)
     hidden = outputs.hidden_states[-1]
     hidden.float().pow(2).mean().backward()
     grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
@@ -147,11 +147,11 @@ def _partition(model):
     return undo
 
 
-def _partitioned_forward(model, inputs):
-    """Hidden states and logits of a forward on partitioned parameters (the logits are read after the forward)."""
+def _partitioned_forward(model, inputs, **extra):
+    """Hidden states and logits of a forward on partitioned parameters."""
     undo = _partition(model)
     try:
-        outputs = model(**inputs, output_attentions=False, output_hidden_states=True, return_dict=True)
+        outputs = model(**inputs, output_attentions=False, output_hidden_states=True, return_dict=True, **extra)
         return outputs.hidden_states[-1].detach().clone(), outputs.logits.detach().clone()
     finally:
         undo()
@@ -182,7 +182,7 @@ def _picklable(model):
         return False
 
 
-def _check_copies(family, model, inputs, reference, picklable):
+def _check_copies(family, model, inputs, reference, picklable, extra=None):
     """A deep copy (an EMA or teacher copy) runs on its own weights, and the model can be pickled."""
     import copy
     import io
@@ -191,13 +191,13 @@ def _check_copies(family, model, inputs, reference, picklable):
     with torch.no_grad():
         for parameter in twin.parameters():
             parameter.zero_()
-    kwargs = dict(output_attentions=False, output_hidden_states=True, return_dict=True)
+    kwargs = dict(output_attentions=False, output_hidden_states=True, return_dict=True, **(extra or {}))
     with torch.no_grad():
         ours, theirs = model(**inputs, **kwargs), twin(**inputs, **kwargs)
     assert torch.equal(ours.hidden_states[-1], reference), f"{family}: the model changed when it was copied"
     assert not torch.equal(theirs.hidden_states[-1], reference), f"{family}: a deep copy runs the original's weights"
     assert torch.equal(theirs.logits, torch.zeros_like(theirs.logits)), f"{family}: a deep copy uses the original's head"
-    assert type(ours).__name__ == type(theirs).__name__ == "HiddenOnlyOutput", (type(ours), type(theirs))
+    assert type(ours) is type(theirs), (type(ours), type(theirs))
     if not picklable:  # transformers 5 keeps a local function on the model: it cannot be pickled, patched or not
         return
     buffer = io.BytesIO()
@@ -293,18 +293,23 @@ def _check(family):
         torch.equal(hidden, reference["uniform"][0]) and torch.equal(logits, reference["uniform"][2]))
 
     os.environ["STARVLA_FAST"] = ",".join(BACKBONE_PATHS)
-    applied, skipped = fast._run("backbone", SimpleNamespace(model=model))
+    from starVLA.fast import hidden_only
+
+    interface = SimpleNamespace(model=model)
+    applied, skipped = fast._run("backbone", interface)
     # transformers 5 builds its masks differently: attn_mask checks its builder against the installed one first
     expected = [p for p in BACKBONE_PATHS if not (p == "attn_mask" and p in skipped)]
     assert sorted(applied) == sorted(expected) and set(skipped) <= {"attn_mask"}, (applied, skipped)
-    with torch.no_grad():  # hidden_only's first call runs the default forward and decides (text only: no grid cached)
-        model(input_ids=torch.randint(5, 140, (2, 9)), output_hidden_states=True, return_dict=True)
+    # what a framework that reads hidden states only passes (hidden_only): the model's own logits_to_keep=1
+    extra = hidden_only.no_logits(interface)
+    assert extra == {"logits_to_keep": 1}, extra
 
     # DeepSpeed ZeRO-3: parameters exist only inside their module's forward, the lazily computed logits included.
     # First, so that the patched forward meets these grids with nothing cached.
     for name in ("uniform", "mixed sizes") if partitioned else ():
-        hidden, logits = _partitioned_forward(model, _inputs(model, cases[name]))
+        hidden, _ = _partitioned_forward(model, _inputs(model, cases[name]), **extra)
         assert torch.equal(hidden, reference[name][0]), f"{family} / {name}: hidden state differs when partitioned"
+        hidden, logits = _partitioned_forward(model, _inputs(model, cases[name]))
         assert torch.equal(logits, reference[name][2]), f"{family} / {name}: logits differ when partitioned"
     from starVLA.model.modules.vlm import monkey_patch
 
@@ -319,16 +324,17 @@ def _check(family):
         if name == no_windows:  # the layout cannot be derived for this grid: the forward runs as upstream
             monkey_patch._window_layout = unavailable
         try:
-            hidden, grads, outputs = _run(model, _inputs(model, grids))
+            hidden, grads, outputs = _run(model, _inputs(model, grids), **extra)
         finally:
             monkey_patch._window_layout = window_layout
         ref_hidden, ref_grads, ref_logits = reference[name]
-        assert type(outputs).__name__ == "HiddenOnlyOutput", type(outputs)
         assert torch.equal(hidden, ref_hidden), f"{family} / {name}: hidden state differs"
         assert grads.keys() == ref_grads.keys()
         for key in grads:
             assert torch.equal(grads[key], ref_grads[key]), f"{family} / {name}: gradient of {key} differs"
-        assert torch.equal(outputs.logits, ref_logits), f"{family} / {name}: lazily computed logits differ"
+        assert outputs.logits.shape[1] == 1  # the last position only (its value: another matrix-product shape)
+        _, _, plain = _run(model, _inputs(model, grids))  # a call without `extra` is the model's own, full logits
+        assert torch.equal(plain.logits, ref_logits), f"{family} / {name}: logits differ"
     _check_mask_builder()
     # what was memoized is kept on the model it was made for (not under its address, which another model may get)
     assert set(model.model.visual.__dict__["_starvla_tables"]) >= {"layouts"}, model.model.visual.__dict__.keys()
@@ -342,7 +348,7 @@ def _check(family):
     tokens, last_hidden = _generate_with_hidden_states(model, _inputs(model, cases["uniform"]))
     assert torch.equal(tokens, generated_hidden[0]) and torch.equal(last_hidden, generated_hidden[1]), \
         f"{family}: generate(output_hidden_states=True) differs"
-    _check_copies(family, model, _inputs(model, cases["uniform"]), reference["uniform"][0], picklable)
+    _check_copies(family, model, _inputs(model, cases["uniform"]), reference["uniform"][0], picklable, extra)
     # a call with labels takes the upstream path
     inputs = _inputs(model, cases["uniform"])
     assert model(**inputs, labels=inputs["input_ids"], output_hidden_states=True).loss is not None
@@ -976,7 +982,7 @@ def test_plain_allreduce():
 
 def test_compile_fallbacks():
     """compile_world_model finds the blocks of a world-model backbone; a layer the compiler cannot handle runs eagerly
-    instead of failing the step; hidden_only falls back to the default forward for a wrapper that needs its logits."""
+    instead of failing the step; hidden_only does not apply to a model without logits_to_keep."""
     import torch
 
     from starVLA.fast import compile as regional
@@ -1012,7 +1018,7 @@ def test_compile_fallbacks():
     x = torch.zeros(2, requires_grad=True)
     assert torch.equal(call(x), x + 1) and torch.equal(call(x), x + 1)
 
-    class Wrapper(torch.nn.Module):  # post-processes its logits: cannot run without the head
+    class Wrapper(torch.nn.Module):  # no logits_to_keep: hidden_only does not apply, nothing is changed
         def __init__(self):
             super().__init__()
             self.lm_head = torch.nn.Linear(4, 3)
@@ -1023,10 +1029,7 @@ def test_compile_fallbacks():
 
     vlm = torch.nn.Module()
     vlm.model = Wrapper()
-    assert hidden_only.apply(vlm)
-    x = torch.randn(2, 4)
-    out = vlm.model(x, output_hidden_states=True)
-    assert torch.equal(out["logits"], Wrapper.forward(vlm.model, x)["logits"])
+    assert not hidden_only.apply(vlm) and hidden_only.no_logits(vlm) == {} and "forward" not in vars(vlm.model)
     class Head(torch.nn.Module):  # dropout in a compiled head block draws the same masks as eager
         def __init__(self):
             super().__init__()
@@ -1157,9 +1160,9 @@ def test_other_backbones():
     framework = torch.nn.Module()  # MiniCPM-RobotManip: the framework's own model holds the backbone as `vlm`
     framework.model = torch.nn.Module()
     framework.model.vlm = _tiny("qwen3")
-    os.environ["STARVLA_FAST"] = "hidden_only"
+    os.environ["STARVLA_FAST"] = "vision_pos"
     fast.accelerate_framework(framework)
-    assert type(vars(framework.model.vlm).get("forward")).__name__ == "_HiddenOnlyForward"
+    assert vars(framework.model.vlm.model.visual).get("_starvla_vision_pos")  # the backbone paths reached it
     interface = SimpleNamespace(model=_tiny("qwen3"))  # a backbone that went through get_vlm_model is not redone
     fast.accelerate_backbone(interface)
     framework.model.vlm = interface.model

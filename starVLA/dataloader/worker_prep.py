@@ -22,6 +22,8 @@ import types
 import uuid
 import weakref
 import zlib
+
+from starVLA.fast import _dispatch
 from functools import partial
 from types import SimpleNamespace
 
@@ -461,8 +463,13 @@ def prepare_framework_inputs_in_workers(framework):
 
 
 def _versions(*tensors):
-    """In-place modification counters; None for a missing tensor or one made under inference mode (which has none)."""
-    return tuple(None if t is None or t.is_inference() else t._version for t in tensors)
+    """What changes when a tensor's values change: its in-place modification counter (None for a tensor made under
+    inference mode, which has none) and its storage (`.data =` and `set_()` give it other values without counting)."""
+    return tuple(
+        None if t is None else (None if t.is_inference() else t._version, t.data_ptr(), t.storage_offset(),
+                                tuple(t.shape), t.stride())
+        for t in tensors
+    )
 
 
 def _attach_position_ids(inputs, position_ids):
@@ -493,34 +500,32 @@ def _give_position_ids(module, args, kwargs):
     return args, {**kwargs, "position_ids": position_ids}
 
 
+def _bind(images, instructions, solutions=None, **kwargs):
+    return images, instructions, solutions, kwargs
+
+
 class _BuildInputs:
-    """An interface's `build_qwenvl_inputs` (or a framework's `_build_vlm_inputs`), replaced on the instance: the
-    inputs a worker built for exactly this call, or the method it replaces."""
+    """State of an interface's `build_qwenvl_inputs` (or a framework's `_build_vlm_inputs`), see
+    starVLA/fast/_dispatch.py: the inputs a worker built for exactly this call, or the method itself. It holds no
+    module: the dispatcher hands it the instance, so copies and DataParallel replicas build their own inputs, on their
+    own device."""
 
-    def __init__(self, owner, method, key):
-        self.owner, self.method, self.key = owner, method, key
-        self.replaced = vars(owner).get(method)  # a method someone else had set on the instance, if any
+    def __init__(self, method, key):
+        self.method, self.key = method, key
 
-    def original(self, *args, **kwargs):
-        if self.replaced is not None:
-            return self.replaced(*args, **kwargs)
-        return getattr(type(self.owner), self.method)(self.owner, *args, **kwargs)
-
-    @property
-    def __signature__(self):
-        return inspect.signature(
-            self.replaced if self.replaced is not None else getattr(type(self.owner), self.method).__get__(self.owner)
-        )
-
-    def __call__(self, images, instructions, solutions=None, **kwargs):
+    def __call__(self, call, owner, args, kwargs):
         prepared = None
-        if solutions is None and not kwargs and _inputs_arrived:
-            prepared = _take_inputs(images, instructions, self.key, _state(self.owner, self.method))
+        if _inputs_arrived:
+            try:  # bound as upstream's (images, instructions, solutions=None, **kwargs) would bind them
+                images, instructions, solutions, extra = _bind(*args, **kwargs)
+            except TypeError:
+                images = None  # a call upstream would reject: let it
+            else:
+                if solutions is None and not extra:
+                    prepared = _take_inputs(images, instructions, self.key, _state(owner, self.method))
         if prepared is None:
-            if solutions is not None:
-                kwargs["solutions"] = solutions
-            return self.original(images, instructions, **kwargs)
-        device = self.owner.model.device
+            return call(*args, **kwargs)
+        device = owner.model.device
         data = {key: value.to(device) for key, value in prepared.items()}
         position_ids = data.pop(_POSITION_IDS, None)
         inputs = type(prepared)(data=data)  # with the keys the interface itself returns
@@ -534,8 +539,10 @@ def _install(interface, method):
     original = getattr(interface, method, None)
     if not callable(original) or getattr(interface, "processor", None) is None or not hasattr(interface, "model"):
         return False
-    if isinstance(original, _BuildInputs):
+    if _dispatch.state(interface, method, "worker_prep") is not None:
         return True
+    if method in vars(interface):  # set on the instance: the class-level dispatch would not see the calls
+        return False
     try:
         builder = Builder(interface, method)
         try:
@@ -552,7 +559,7 @@ def _install(interface, method):
         logger.info(f"worker_prep: {type(interface).__name__} not supported ({type(error).__name__}: {error})")
         return False
 
-    setattr(interface, method, _BuildInputs(interface, method, builder.key))
+    _dispatch.install(interface, method, "worker_prep", _BuildInputs(method, builder.key))
     if builder.rope is not None and _give_position_ids not in interface.model._forward_pre_hooks.values():
         interface.model.register_forward_pre_hook(_give_position_ids, with_kwargs=True)
     _builder = builder
@@ -946,24 +953,27 @@ def _probe_examples(framework, stand_in):
     )
 
 
+def _bind_examples(examples, include_actions):
+    return examples, include_actions
+
+
 class _PrepareExamples:
-    """A framework's `_prepare_examples`, replaced on the instance: what a worker prepared for exactly this batch, or
-    the method it replaces."""
+    """State of a framework's `_prepare_examples` (see starVLA/fast/_dispatch.py): what a worker prepared for exactly
+    this batch, or the method itself. Holds no module."""
 
-    def __init__(self, owner, key):
-        self.owner, self.key = owner, key
-        self.replaced = vars(owner).get("_prepare_examples")  # a method someone else had set on the instance, if any
+    def __init__(self, key):
+        self.key = key
 
-    def original(self, *args, **kwargs):
-        if self.replaced is not None:
-            return self.replaced(*args, **kwargs)
-        return type(self.owner)._prepare_examples(self.owner, *args, **kwargs)
-
-    def __call__(self, examples, include_actions, *args, **kwargs):
+    def __call__(self, call, owner, args, kwargs):
         prepared = None
-        if include_actions and not args and not kwargs and _examples_arrived:
-            prepared = _take_examples(examples, self.key, _settings_state(_settings(self.owner)))
-        return prepared if prepared is not None else self.original(examples, include_actions, *args, **kwargs)
+        if _examples_arrived:
+            try:  # bound as upstream's (examples, include_actions) would bind them
+                examples, include_actions = _bind_examples(*args, **kwargs)
+            except TypeError:
+                include_actions = False  # a call upstream would reject: let it
+            if include_actions:
+                prepared = _take_examples(examples, self.key, _settings_state(_settings(owner)))
+        return prepared if prepared is not None else call(*args, **kwargs)
 
 
 def prepare_examples_in_workers(framework):
@@ -972,8 +982,10 @@ def prepare_examples_in_workers(framework):
     original = getattr(framework, "_prepare_examples", None)
     if not callable(original):
         return False
-    if isinstance(original, _PrepareExamples):
+    if _dispatch.state(framework, "_prepare_examples", "worker_examples") is not None:
         return True
+    if "_prepare_examples" in vars(framework):  # set on the instance: the class-level dispatch would not see it
+        return False
     try:
         stand_in = FrameworkStandIn(framework)
         if not _probe_examples(framework, stand_in):
@@ -982,7 +994,7 @@ def prepare_examples_in_workers(framework):
         logger.info(f"worker_examples: {type(framework).__name__} not supported ({type(error).__name__}: {error})")
         return False
 
-    framework._prepare_examples = _PrepareExamples(framework, stand_in.key)
+    _dispatch.install(framework, "_prepare_examples", "worker_examples", _PrepareExamples(stand_in.key))
     _framework_stand_in = stand_in
     return True
 

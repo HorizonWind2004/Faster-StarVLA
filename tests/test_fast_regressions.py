@@ -40,6 +40,21 @@ def _inputs(model, grids):
     return inputs(model, grids)
 
 
+class _JointFramework(torch.nn.Module):  # PI0's structure: a joint-layer method on the class
+    def __init__(self):
+        super().__init__()
+        self.vlm = torch.nn.Module()
+        self.vlm.language_model = torch.nn.Module()
+        self.vlm.language_model.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
+        self.vlm.vision_tower = torch.nn.Module()
+        self.vlm.vision_tower.vision_model = torch.nn.Module()
+        self.vlm.vision_tower.vision_model.encoder = torch.nn.Module()
+        self.vlm.vision_tower.vision_model.encoder.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
+
+    def forward_shared_gemma_layer(self, x):
+        return x
+
+
 @check("13b")
 def _openpi_compile_follows_the_engine():
     """#13, round 2: openpi_compile must not stay in effect once it is known that no DeepSpeed engine steps the model:
@@ -51,30 +66,11 @@ def _openpi_compile_follows_the_engine():
     from starVLA.fast import compile as regional
     from starVLA.fast import openpi
 
-    def framework():
-        model = torch.nn.Module()
-        model.vlm = torch.nn.Module()
-        model.vlm.language_model = torch.nn.Module()
-        model.vlm.language_model.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
-        model.vlm.vision_tower = torch.nn.Module()
-        model.vlm.vision_tower.vision_model = torch.nn.Module()
-        model.vlm.vision_tower.vision_model.encoder = torch.nn.Module()
-        model.vlm.vision_tower.vision_model.encoder.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
-        model.forward_shared_gemma_layer = types_method(model)
-        return model
-
-    def types_method(model):
-        import types
-
-        class Joint:  # a class method, as on PI0
-            def forward_shared_gemma_layer(self, x):
-                return x
-
-        return types.MethodType(Joint.forward_shared_gemma_layer, model)
+    framework = _JointFramework
 
     def compiled(model):
         layer = model.vlm.vision_tower.vision_model.encoder.layers[0]
-        return [isinstance(vars(o).get(n), regional._CompiledForTraining)
+        return [regional.compiled(o, n) is not None
                 for o, n in ((model, "forward_shared_gemma_layer"), (layer, "forward"))]
 
     saved = os.environ.pop("STARVLA_DISABLE_DEEPSPEED", None)
@@ -339,7 +335,7 @@ def _condition_once_needs_a_stated_repeat():
         results.append(run(model, repeat_condition(leaf, 2), leaf))
     hook.remove()
     assert all(torch.allclose(a, b, atol=1e-12, rtol=1e-10) for a, b in zip(results[0][:2], results[1][:2]))
-    assert projected and projected[0][0] == 4  # the projection's output still has every row
+    assert projected and projected[0][0] == 2  # the key projection ran on the first copy only
 
 
 @check("2b")
@@ -445,92 +441,6 @@ def _compiled_copy_uses_its_own_weights():
     torch.save(real, io.BytesIO())
 
 
-@check("11b")
-def _hidden_only_first_call_has_no_side_effects():
-    """#11, round 2: deciding whether hidden_only applies must not run anything twice or touch global state: a
-    caller's DynamicCache gets one forward's keys and values, a BatchNorm one update, and another thread's random
-    draws are not rewound; a wrapper that starts post-processing its logits after the first call fails with an
-    error that names hidden_only. On 0327444 the failed trial and its rerun wrote the cache twice (length 3 -> 6),
-    updated BatchNorm twice, and restoring the global random state replayed another thread's draws."""
-    import threading
-
-    from transformers import DynamicCache, Gemma2Config, Gemma2ForCausalLM
-
-    from starVLA.fast import hidden_only
-
-    config = Gemma2Config(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
-                          num_attention_heads=2, num_key_value_heads=2, head_dim=8, max_position_embeddings=32,
-                          attention_dropout=0.0)
-    torch.manual_seed(0)
-    model = Gemma2ForCausalLM._from_config(config, attn_implementation="eager").eval()
-    reference = copy.deepcopy(model)
-    assert hidden_only.apply(SimpleNamespace(model=model))
-    results = []
-    for m in (reference, model, model):
-        cache = DynamicCache()
-        with torch.no_grad():
-            out = m(input_ids=torch.tensor([[2, 4, 6]]), past_key_values=cache, use_cache=True,
-                    output_hidden_states=True)
-        results.append((cache.get_seq_length(), out.logits))
-    assert all(length == 3 for length, _ in results), [length for length, _ in results]
-    assert all(torch.equal(logits, results[0][1]) for _, logits in results)
-
-    class Stateful(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.bn, self.lm_head = torch.nn.BatchNorm1d(4), torch.nn.Linear(4, 3)
-
-        def forward(self, x, output_hidden_states=False):
-            h = self.bn(x)
-            return {"logits": torch.tanh(self.lm_head(h)), "hidden_states": (h,)}
-
-    m = Stateful()
-    r = copy.deepcopy(m)
-    assert hidden_only.apply(SimpleNamespace(model=m))
-    x = torch.randn(3, 4)
-    for _ in range(2):
-        r(x, output_hidden_states=True), m(x, output_hidden_states=True)
-    assert r.bn.num_batches_tracked == m.bn.num_batches_tracked == 2 and torch.equal(r.bn.running_mean, m.bn.running_mean)
-
-    class Postprocessed(torch.nn.Module):  # its first call waits while another thread draws random numbers
-        def __init__(self, entered, release):
-            super().__init__()
-            self.lm_head, self.entered, self.release, self.calls = torch.nn.Linear(4, 3), entered, release, 0
-
-        def forward(self, x, output_hidden_states=False):
-            self.calls += 1
-            if self.calls == 1:
-                self.entered.set()
-                assert self.release.wait(10)
-            return {"logits": torch.tanh(self.lm_head(x)), "hidden_states": (x,)}
-
-    entered, release = threading.Event(), threading.Event()
-    m = Postprocessed(entered, release)
-    assert hidden_only.apply(SimpleNamespace(model=m))
-    torch.manual_seed(491)
-    worker = threading.Thread(target=lambda: m(torch.ones(2, 4), output_hidden_states=True))
-    worker.start()
-    assert entered.wait(10)
-    other = torch.rand(8)
-    release.set()
-    worker.join(10)
-    assert not torch.equal(other, torch.rand(8)), "another thread's random draws were replayed"
-
-    config.final_logit_softcapping = None
-    m = Gemma2ForCausalLM._from_config(config, attn_implementation="eager").eval()
-    assert hidden_only.apply(SimpleNamespace(model=m))
-    ids = torch.tensor([[2, 4, 6]])
-    m(input_ids=ids, output_hidden_states=True, use_cache=False)
-    assert isinstance(m(input_ids=ids, output_hidden_states=True, use_cache=False), hidden_only.HiddenOnlyOutput)
-    m.config.final_logit_softcapping = 30.0
-    try:
-        m(input_ids=ids, output_hidden_states=True, use_cache=False)
-    except RuntimeError as error:
-        assert "hidden_only" in str(error)
-    else:
-        raise AssertionError("expected an error that names hidden_only")
-
-
 # ------------------------------------------------------------------------------------------------------------------ #12
 @check(12)
 def _compiled_forward_keeps_its_signature():
@@ -553,49 +463,6 @@ def _compiled_forward_keeps_its_signature():
     assert inspect.signature(layer.forward) == inspect.signature(type(layer).forward.__get__(layer))
     with torch.no_grad():
         assert torch.equal(model.generate(**inputs, max_new_tokens=2, do_sample=False), reference)
-
-
-@check("4b")
-def _hidden_only_output_lifecycle():
-    """#4, round 2: a deferred-logits output that is pickled (or deep-copied) must keep the logits of its forward
-    (they are computed when it is pickled; version counters do not survive pickling), and a read after the head's
-    weight was replaced by another Parameter or converted (`.half()`) must raise an error that names hidden_only
-    instead of computing with other weights. On 0327444 a pickled output raised a weight-version error although no
-    weight had changed, a replaced Parameter gave logits of the new weights (difference 0.62), and .half() failed
-    with a dtype mismatch."""
-    import io
-
-    from starVLA.fast import hidden_only
-
-    def build():
-        torch.manual_seed(0)
-        model = _tiny("qwen3").train()
-        inputs = _inputs(model, [(4, 4)] * 4)
-        expected = model(**inputs, output_hidden_states=True, use_cache=False).logits.detach()
-        assert hidden_only.apply(SimpleNamespace(model=model))
-        model(**inputs, output_hidden_states=True, use_cache=False)  # the first call decides
-        out = model(**inputs, output_hidden_states=True, use_cache=False)
-        assert isinstance(out, hidden_only.HiddenOnlyOutput)
-        return model, out, expected
-
-    model, out, expected = build()
-    buffer = io.BytesIO()
-    torch.save(out, buffer)
-    buffer.seek(0)
-    assert torch.equal(torch.load(buffer, weights_only=False).logits.detach(), expected)
-
-    for change in ("replace", "half"):
-        model, out, _ = build()
-        if change == "replace":
-            model.lm_head.weight = torch.nn.Parameter(torch.zeros_like(model.lm_head.weight))
-        else:
-            model.half()
-        try:
-            out.logits
-        except RuntimeError as error:
-            assert "hidden_only" in str(error), (change, str(error)[:200])
-        else:
-            raise AssertionError(f"{change}: logits of other weights returned for an earlier forward")
 
 
 # ------------------------------------------------------------------------------------------------------------------- #5
@@ -668,81 +535,6 @@ def _prefix_framework():
             self.vlm, self.image_keys = _PrefixVLM(), ("a", "b")
 
     return Framework
-
-
-@check(6)
-def _openpi_copy_uses_its_own_vlm():
-    """#6: openpi_one_pass and unused_views (alone and together) must leave a deep copy of the framework computing with
-    the copy's VLM, and must not install twice. On c3d0016 the replaced embed_prefix closed over the original's bound
-    method and VLM: a copy with all weights zeroed still returned the original's embeddings."""
-    from starVLA.fast import openpi
-
-    Framework = _prefix_framework()
-    torch.manual_seed(0)
-    args = ([torch.randn(2, 3, 4), torch.randn(2, 3, 4)], [torch.ones(2, dtype=torch.bool)] * 2,
-            torch.ones(2, 2, dtype=torch.long), torch.ones(2, 2, dtype=torch.bool))
-    for paths in (["one_pass"], ["unused_views"], ["one_pass", "unused_views"]):
-        model = Framework()
-        reference = model.embed_prefix(*args)[0]
-        for path in paths + paths:  # twice: installed once
-            assert getattr(openpi, path)(model)
-        assert torch.allclose(model.embed_prefix(*args)[0], reference, atol=1e-6)  # the same embeddings to rounding
-        twin = copy.deepcopy(model)
-        with torch.no_grad():
-            for p in twin.parameters():
-                p.zero_()
-            assert twin.embed_prefix(*args)[0].abs().max() == 0, f"{paths}: the copy used the original's weights"
-        assert model.embed_prefix(*args)[0].abs().max() > 0
-        assert "embed_image" not in vars(model.vlm) and "embed_image" not in vars(twin.vlm)
-        chain, function = [], vars(model)["embed_prefix"]
-        while function is not None:
-            chain.append(type(function).__name__)
-            function = function.replaced
-        assert len(chain) == len(paths), chain
-
-
-@check("6b")
-def _one_pass_concurrent_calls():
-    """#6, round 2: two concurrent embed_prefix calls on the same framework with openpi_one_pass must each get their
-    own views' embeddings, also when an earlier replacement of embed_prefix is in the chain; nothing is set on the
-    framework or its VLM during a call. On 0327444 the second call found the first call's temporary embed_image
-    (a lookup by tensor id) and raised KeyError."""
-    import threading
-    import types
-    from concurrent.futures import ThreadPoolExecutor
-
-    from starVLA.fast import openpi
-
-    Framework = _prefix_framework()
-    torch.manual_seed(0)
-    model = Framework()
-    original = Framework.embed_prefix
-    entered, release = threading.Event(), threading.Event()
-
-    def gated(self, *args):  # an earlier replacement; the first call waits inside it
-        if threading.current_thread().name.endswith("_0"):
-            entered.set()
-            assert release.wait(20)
-        return original(self, *args)
-
-    def arguments(seed):
-        g = torch.Generator().manual_seed(seed)
-        return ([torch.randn(2, 3, 4, generator=g), torch.randn(2, 3, 4, generator=g)],
-                [torch.ones(2, dtype=torch.bool)] * 2, torch.ones(2, 2, dtype=torch.long), torch.ones(2, 2, dtype=torch.bool))
-
-    expected = [original(model, *arguments(seed))[0] for seed in (1, 2)]
-    model.embed_prefix = types.MethodType(gated, model)
-    assert openpi.one_pass(model)
-    with ThreadPoolExecutor(2) as pool:
-        first = pool.submit(model.embed_prefix, *arguments(1))
-        assert entered.wait(20)
-        try:
-            second = pool.submit(model.embed_prefix, *arguments(2)).result()
-        finally:
-            release.set()
-        first = first.result()
-    assert torch.allclose(first[0], expected[0], atol=1e-6) and torch.allclose(second[0], expected[1], atol=1e-6)
-    assert "embed_image" not in vars(model.vlm)
 
 
 # ------------------------------------------------------------------------------------------------------------------- #7
@@ -882,236 +674,23 @@ def _openpi_compile_needs_deepspeed():
     torch's AdamW then decays and keeps state for weights the default step leaves untouched. Under DeepSpeed (which
     zero-fills None gradients itself) it still applies. On c3d0016 it applied in both cases; the reviewer's tiny-PI0
     reproduction showed a weight change of 6.2e-6 and new optimizer state."""
+    from starVLA.fast import compile as regional
     from starVLA.fast import openpi
 
-    def framework():
-        model = torch.nn.Module()
-        model.vlm = torch.nn.Module()
-        model.vlm.language_model = torch.nn.Module()
-        model.vlm.language_model.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
-        model.forward_shared_gemma_layer = lambda *args: args
-        return model
+    framework = _JointFramework
 
     saved = os.environ.get("STARVLA_DISABLE_DEEPSPEED")
     try:
         os.environ["STARVLA_DISABLE_DEEPSPEED"] = "1"
         plain = framework()
         assert not openpi.compile_layers(plain), "openpi_compile applied without DeepSpeed"
-        assert not getattr(plain, "_starvla_openpi_compiled", False) and "forward_shared_gemma_layer" in vars(plain)
-        assert not hasattr(vars(plain)["forward_shared_gemma_layer"], "compiled")
+        assert not getattr(plain, "_starvla_openpi_gate", None) and regional.compiled(plain, "forward_shared_gemma_layer") is None
         del os.environ["STARVLA_DISABLE_DEEPSPEED"]
         assert openpi.compile_layers(framework())  # the trainer's default: DeepSpeed
     finally:
         os.environ.pop("STARVLA_DISABLE_DEEPSPEED", None)
         if saved is not None:
             os.environ["STARVLA_DISABLE_DEEPSPEED"] = saved
-
-
-# ------------------------------------------------------------------------------------------------------------------ #10
-@check(10)
-def _hidden_only_output_indexes_like_model_output():
-    """#10: the output of a hidden-only call must index, slice, iterate and convert to a tuple like the ModelOutput
-    it stands for: outputs[0] is the logits of a call without labels. On c3d0016 integer indices went to the wrapper's
-    output without logits, and outputs[0] returned Qwen3-VL's rope_deltas ([2, 1]) instead of the logits."""
-    from starVLA.fast import hidden_only
-
-    model = _tiny("qwen3")
-    inputs = _inputs(model, [(4, 4)] * 4)
-    reference = model(**inputs, output_hidden_states=True, use_cache=False)
-    assert hidden_only.apply(SimpleNamespace(model=model))
-    model(**inputs, output_hidden_states=True, use_cache=False)  # the first call decides (default forward)
-    out = model(**inputs, output_hidden_states=True, use_cache=False)
-    assert isinstance(out, hidden_only.HiddenOnlyOutput)
-
-    def same(a, b):
-        if isinstance(a, (tuple, list)):
-            return type(a) is type(b) and len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
-        if callable(getattr(a, "keys", None)):  # a nested ModelOutput (transformers 5: image_outputs)
-            return type(a) is type(b) and list(a.keys()) == list(b.keys()) and all(same(a[k], b[k]) for k in a.keys())
-        return torch.equal(a, b) if torch.is_tensor(a) else a == b
-
-    assert list(out.keys()) == list(reference.keys()) and list(out) == list(reference) and len(out) == len(reference)
-    assert same(out[0], reference[0]) and out[0].shape == reference.logits.shape, getattr(out[0], "shape", None)
-    assert same(out[-1], reference[-1]) and same(out[1:], reference[1:]) and same(out[:2], reference[:2])
-    assert same(out.to_tuple(), reference.to_tuple()) and same(out.values(), list(reference.values()))
-    assert same(out.get("logits"), reference.get("logits")) and out.get("loss") is None
-
-
-@check("3b")
-def _shallow_copy_runs_the_copy():
-    """#3, round 2: a shallow copy (copy.copy) of a module whose method a fast path replaced must run the copy: its
-    training flag, its own replacing object. Checked for a compiled layer, hidden_only's model, condition_once's DiT
-    and OpenPI's embed_prefix. On 0327444 copy.copy(dropout).eval() of a compiled dropout layer still ran the
-    original (training) forward: all 64 outputs differed from eval mode."""
-    from starVLA.fast import compile as regional
-    from starVLA.fast import condition_once, hidden_only, openpi
-
-    m = torch.nn.Dropout(0.5).train()
-    x = torch.ones(64)
-    regional._compile_forwards([m], False, regional.RANDOM_OPTIONS)
-    twin = copy.copy(m).eval()
-    with torch.no_grad():
-        assert torch.equal(twin(x), x) and vars(twin)["forward"].owner is twin and vars(m)["forward"].owner is m
-
-    class Wrapper(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.lm_head = torch.nn.Linear(4, 3)
-
-        def forward(self, x, output_hidden_states=False):
-            return {"logits": self.lm_head(x) * (2 if self.training else 1), "hidden_states": (x,)}
-
-    model = Wrapper().train()
-    assert hidden_only.apply(SimpleNamespace(model=model))
-    twin = copy.copy(model).eval()
-    assert vars(twin)["forward"].owner is twin
-    out = twin(torch.ones(2, 4), output_hidden_states=True)
-    assert torch.equal(out["logits"], model.lm_head(torch.ones(2, 4)))  # the copy's (eval) forward
-
-    dit = _dit()
-    assert condition_once.apply(_MarkingFramework(dit))
-    twin = copy.copy(dit)
-    assert vars(twin)["forward"].owner is twin and vars(dit)["forward"].owner is dit
-
-    Framework = _prefix_framework()
-    framework = Framework()
-    assert openpi.one_pass(framework) and openpi.unused_views(framework)
-    twin = copy.copy(framework)
-    chain, function = [], vars(twin)["embed_prefix"]
-    while function is not None:
-        chain.append(function.owner is twin)
-        function = function.replaced
-    assert chain == [True, True], chain
-
-
-# ------------------------------------------------------------------------------------------------------------------- #4
-@check(4)
-def _hidden_only_logits_in_the_forwards_context():
-    """#4: logits that hidden_only computes when they are first read must be the ones the forward would have returned:
-    computed in the forward's autocast, gradient and inference mode, whatever the reader's context; and reading them
-    after the head's weights changed in place must raise instead of returning logits of other weights. On c3d0016 a
-    forward under bf16 autocast read outside it gave fp32 logits with other values, a read under no_grad lost the
-    head's gradient, and an inference-mode forward read outside inference mode raised."""
-    from starVLA.fast import hidden_only
-
-    model = _tiny("qwen3")
-    inputs = _inputs(model, [(4, 4)] * 4)
-
-    def forward():
-        return model(**inputs, output_hidden_states=True, use_cache=False)
-
-    with torch.autocast("cpu", dtype=torch.bfloat16):
-        autocast_reference = forward().logits
-    grad_reference = forward().logits
-    with torch.inference_mode():
-        inference_reference = forward()
-    inference_reference = inference_reference.logits
-    assert hidden_only.apply(SimpleNamespace(model=model))
-    forward()  # the first hidden-only call runs the default forward and decides that the head can be skipped
-
-    with torch.autocast("cpu", dtype=torch.bfloat16):
-        out = forward()
-    assert isinstance(out, hidden_only.HiddenOnlyOutput)
-    logits = out.logits  # read outside autocast
-    assert logits.dtype == autocast_reference.dtype == torch.bfloat16 and torch.equal(logits, autocast_reference)
-
-    out = forward()
-    with torch.no_grad():
-        logits = out.logits  # first read under no_grad
-    assert logits.requires_grad and torch.equal(logits, grad_reference), "the head's gradient was lost"
-    logits.sum().backward()
-    assert model.lm_head.weight.grad is not None
-
-    with torch.inference_mode():
-        out = forward()
-    logits = out.logits  # read outside inference mode
-    assert logits.is_inference() and torch.equal(logits, inference_reference)
-
-    out = forward()
-    with torch.no_grad():
-        model.lm_head.weight.add_(1.0)  # an optimizer step between the forward and the first read
-    try:
-        out.logits
-    except RuntimeError as error:
-        assert "hidden_only" in str(error)
-    else:
-        raise AssertionError("logits of updated weights returned for an earlier forward")
-
-
-@check("10b")
-def _hidden_only_output_copy_and_equality():
-    """#10, round 2: copy() of a hidden-only output keeps its logits and compares equal to the mapping it stands
-    for, as ModelOutput's copy() and == do. On 0327444 copy() went to the wrapper's output without logits (logits
-    None) and `out == dict(out)` was False."""
-    from starVLA.fast import hidden_only
-
-    model = _tiny("qwen3")
-    inputs = _inputs(model, [(4, 4)] * 4)
-    reference = model(**inputs, output_hidden_states=True, use_cache=False)
-    assert hidden_only.apply(SimpleNamespace(model=model))
-    model(**inputs, output_hidden_states=True, use_cache=False)
-    out = model(**inputs, output_hidden_states=True, use_cache=False)
-    assert isinstance(out, hidden_only.HiddenOnlyOutput)
-    duplicate = out.copy()
-    assert type(duplicate) is type(reference.copy()) and list(duplicate.keys()) == list(reference.keys())
-    assert duplicate["logits"] is not None and torch.equal(duplicate["logits"], reference.logits)
-    assert out == dict(out) and out == out
-
-
-# ------------------------------------------------------------------------------------------------------------------ #11
-@check(11)
-def _hidden_only_trial_keeps_the_random_stream():
-    """#11: when hidden_only's first call finds that the wrapper cannot run without its head (Gemma 2 soft-caps its
-    logits), the default forward it falls back to must draw the same dropout masks as without the path: same logits,
-    gradients and generator state. A wrapper that makes logits of its own without failing is detected too. On c3d0016
-    the failed attempt had consumed the random stream, and the fallback's logits differed by 0.15."""
-    from transformers import Gemma2Config, Gemma2ForCausalLM
-
-    from starVLA.fast import hidden_only
-
-    torch.manual_seed(0)
-    config = Gemma2Config(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
-                          num_attention_heads=2, num_key_value_heads=2, head_dim=8, max_position_embeddings=32,
-                          attention_dropout=0.2)
-    model = Gemma2ForCausalLM._from_config(config, attn_implementation="eager").train()
-    ids = torch.tensor([[2, 4, 6, 8, 10], [3, 5, 7, 9, 11]])
-
-    def step():
-        model.zero_grad()
-        torch.manual_seed(123)
-        out = model(input_ids=ids, output_hidden_states=True, return_dict=True, use_cache=False)
-        out.logits.square().mean().backward()
-        grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
-        return out.logits.detach().clone(), grads, torch.get_rng_state()
-
-    reference = step()
-    assert hidden_only.apply(SimpleNamespace(model=model))
-    for _ in range(2):  # the failed trial, then the default forward
-        logits, grads, state = step()
-        assert torch.equal(logits, reference[0]) and torch.equal(state, reference[2]), "another random stream"
-        assert grads.keys() == reference[1].keys() and all(torch.equal(grads[k], reference[1][k]) for k in grads)
-    assert vars(model)["forward"].works is False
-
-    class OwnLogits(torch.nn.Module):  # makes logits without its head's result, and does not fail without it
-        def __init__(self):
-            super().__init__()
-            self.lm_head = torch.nn.Linear(4, 3)
-
-        def forward(self, x, output_hidden_states=False, labels=None, return_dict=True):
-            logits = self.lm_head(x)
-            return {"logits": torch.zeros(2, 3) if logits is None else logits, "hidden_states": (x,)}
-
-    vlm = SimpleNamespace(model=OwnLogits())
-    x = torch.randn(2, 4)
-    expected = OwnLogits.forward(vlm.model, x)["logits"]
-    assert hidden_only.apply(vlm)
-    assert torch.equal(vlm.model(x, output_hidden_states=True)["logits"], expected)  # the first call: the default
-    try:  # it passed its head's output through then, so the head is skipped; its own logits are then caught
-        vlm.model(x, output_hidden_states=True)
-    except RuntimeError as error:
-        assert "hidden_only" in str(error)
-    else:
-        raise AssertionError("logits that are not the head's were returned for a skipped head")
 
 
 # ----------------------------------------------------------------------------------------------- round 2: new items
@@ -1181,8 +760,13 @@ def _backbone_registry_holds_models_not_ids():
                 break
         assert reused is not None, "no address was reused (the check needs one)"
         os.environ["STARVLA_FAST"] = "hidden_only"
-        fast.accelerate_framework(SimpleNamespace(model=SimpleNamespace(vlm=reused)))
-        assert "forward" in vars(reused), "the new backbone was taken for a collected one"
+        hooked, backbone_hook = [], fast.accelerate_backbone
+        fast.accelerate_backbone = lambda vlm: hooked.append(vlm.model) or backbone_hook(vlm)
+        try:
+            fast.accelerate_framework(SimpleNamespace(model=SimpleNamespace(vlm=reused)))
+        finally:
+            fast.accelerate_backbone = backbone_hook
+        assert hooked == [reused], "the new backbone was taken for a collected one"
     finally:
         os.environ.pop("STARVLA_FAST", None)
         if saved is not None:
@@ -1207,13 +791,13 @@ def _compile_failures_stay_with_their_cause():
         pass
     else:
         raise AssertionError("a wrong input did not raise")
-    assert vars(model)["forward"].works is None, "a wrong input disabled compilation of this layer"
+    assert regional.compiled(model).works is None, "a wrong input disabled compilation of this layer"
     model(torch.ones(2, 4))
-    assert vars(model)["forward"].works is True
+    assert regional.compiled(model).works is True
     other = torch.nn.Linear(4, 4)
     regional._compile_forwards(torch.nn.ModuleList([other]), False, regional.RANDOM_OPTIONS)
     other(torch.ones(2, 4))
-    assert vars(other)["forward"].works is True
+    assert regional.compiled(other).works is True
 
     fail = [False]
 
@@ -1257,11 +841,15 @@ def _explicit_mask_per_thread():
     assert regional.apply_lm(SimpleNamespace(model=model))
     entered, release = threading.Event(), threading.Event()
 
-    def holding(*args, **kwargs):  # stands for the model's own forward, held open
+    language_model = model.model.language_model.forward
+
+    def holding(*args, **kwargs):  # the language model's forward, held open
         entered.set()
         assert release.wait(20)
+        return language_model(*args, **kwargs)
 
-    vars(model)["forward"].replaced = holding
+    model.model.language_model.forward = holding  # inside the interface model's forward (the explicit-mask scope)
+    inputs = _inputs(model, [(4, 4)] * 4)
     arguments = dict(batch_size=2, cache_position=torch.arange(4), kv_length=4,
                      attention_mask=torch.ones(2, 4, dtype=torch.long))
 
@@ -1275,7 +863,7 @@ def _explicit_mask_per_thread():
 
     assert mask() is None
     with ThreadPoolExecutor(1) as pool:
-        future = pool.submit(model)
+        future = pool.submit(lambda: model(**inputs))
         assert entered.wait(20)
         try:
             during = mask()
@@ -1423,130 +1011,522 @@ def _every_replacement_keeps_its_signature():
     assert inspect.signature(framework.embed_prefix) == before
 
 
+# ------------------------------------------------------------- hidden_only: what a framework says it reads (round 3)
+@check(4)
+def _hidden_only_changes_no_plain_call():
+    """#4, #10, #11 and round 3: hidden_only must not change what a call of the model returns unless the caller says it
+    reads hidden states only (hidden_only.no_logits). A plain call is the model's own in every context (autocast,
+    no_grad / inference mode readers, pickling, copy(), indices, after an optimizer step, after .half() / storage
+    swaps of the head) and for any wrapper (post-processing in place or conditionally, a head with dropout); the
+    random stream and the model's state see one forward. Before (c3d0016 .. 4bd41cb) the path inferred "no logits
+    needed" from output_hidden_states=True and deferred the head: logits came from the reader's context, were lost by
+    copy(), indexed as rope_deltas, raised after a head update, were silently wrong after .half()->.float() or a
+    storage swap, and in-place / late / random post-processing was misjudged."""
+    import io
+
+    from transformers.modeling_outputs import CausalLMOutput
+
+    from starVLA.fast import hidden_only
+
+    torch.manual_seed(0)
+    model = _tiny("qwen3").train()
+    reference = copy.deepcopy(model)
+    inputs = _inputs(model, [(4, 4)] * 4)
+    interface = SimpleNamespace(model=model)
+    assert hidden_only.apply(interface)
+    hidden_only.apply(interface)  # twice: nothing stacks
+
+    def call(m, **extra):
+        return m(**inputs, output_hidden_states=True, use_cache=False, **extra)
+
+    for context in ("plain", "autocast", "no_grad", "inference"):
+        outs = []
+        for m in (reference, model):
+            if context == "autocast":
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    out = call(m)
+            elif context == "inference":
+                with torch.inference_mode():
+                    out = call(m)
+            else:
+                out = call(m)
+            if context == "no_grad":
+                with torch.no_grad():
+                    logits = out.logits
+            else:
+                logits = out.logits
+            outs.append((type(out), logits, out[0], list(out.keys()), out.copy()["logits"]))
+        (t0, l0, i0, k0, c0), (t1, l1, i1, k1, c1) = outs
+        assert t0 is t1 and k0 == k1 and torch.equal(l0, l1) and torch.equal(i0, i1) and torch.equal(c0, c1), context
+        assert l0.requires_grad == l1.requires_grad, context
+    out = call(model)
+    buffer = io.BytesIO()
+    torch.save(out.logits.detach(), buffer)
+    with torch.no_grad():  # an optimizer step, then the logits of the earlier forward: as upstream, they are read
+        model.lm_head.weight.add_(1.0)
+    assert torch.isfinite(out.logits).all()
+    assert hidden_only.no_logits(interface) == {"logits_to_keep": 1}
+    assert hidden_only.no_logits(SimpleNamespace(model=reference)) == {}  # not applied: nothing changes
+    assert "forward" not in vars(model) and "forward" not in vars(model.lm_head)  # nothing is replaced
+
+    # the opt-in: hidden states, gradients and the random stream as upstream; logits of the last position only
+    torch.manual_seed(0)
+    model, reference = _tiny("qwen3").train(), None
+    reference = copy.deepcopy(model)
+    interface = SimpleNamespace(model=model)
+    assert hidden_only.apply(interface)
+    results = []
+    for m, extra in ((reference, {}), (model, hidden_only.no_logits(interface))):
+        m.zero_grad()
+        torch.manual_seed(3)
+        out = call(m, **extra)
+        out.hidden_states[-1].square().mean().backward()
+        results.append((out.hidden_states[-1].detach(), {n: p.grad for n, p in m.named_parameters() if p.grad is not None},
+                        torch.get_rng_state(), out.logits.shape[1]))
+    (h0, g0, r0, n0), (h1, g1, r1, n1) = results
+    assert torch.equal(h0, h1) and g0.keys() == g1.keys() and all(torch.equal(g0[k], g1[k]) for k in g0)
+    assert torch.equal(r0, r1) and n0 > 1 and n1 == 1
+
+    class Wrapper(torch.nn.Module):  # the round-3 wrappers: no logits_to_keep, so the path does not apply
+        def __init__(self, mode):
+            super().__init__()
+            self.mode = mode
+            self.lm_head = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Dropout(0.5)) \
+                if mode == "dropout" else torch.nn.Linear(4, 4)
+
+        def forward(self, x, output_hidden_states=True):
+            y = self.lm_head(x)
+            if self.mode == "inplace":
+                y.tanh_()
+            return CausalLMOutput(logits=y, hidden_states=(x + torch.rand_like(x),))
+
+    for mode in ("dropout", "inplace"):
+        torch.manual_seed(42)
+        a = Wrapper(mode)
+        b = copy.deepcopy(a)
+        assert not hidden_only.apply(SimpleNamespace(model=b))
+        for _ in range(3):
+            torch.manual_seed(123)
+            r = a(torch.ones(3, 4))
+            torch.manual_seed(123)
+            o = b(torch.ones(3, 4))
+            assert torch.equal(r.logits, o.logits) and torch.equal(r.hidden_states[0], o.hidden_states[0]), mode
+
+
+# ----------------------------------------------------------- copies, replicas, custom __copy__, pickling (round 3)
+class _CustomCopy(torch.nn.Module):  # a class with its own (default-like) shallow copy
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(2, 2)
+
+    def forward(self, x):
+        return torch.nn.functional.dropout(self.linear(x), 0.5, self.training)
+
+    def __copy__(self):
+        duplicate = object.__new__(type(self))
+        duplicate.__dict__ = self.__dict__.copy()
+        return duplicate
+
+
+@check(25)
+def _copies_and_replicas_run_on_themselves():
+    """P1 / P3 (round 3): every copy of a module with a fast path runs on itself: a DataParallel replica
+    (_replicate_for_data_parallel, its own weights), a shallow copy made by the class's own __copy__ (its own training
+    flag), the optimizer of grad_cast shallow-copied, deep-copied and pickled (its own flatten). Checked for a compiled
+    layer, condition_once's DiT, OpenPI's embed_prefix and grad_cast. Before, the replacing objects held the original:
+    a replica with weight 3 returned the original's 2, a custom __copy__ kept the original's training flag, and
+    grad_cast's optimizer failed to unpickle."""
+    import pickle
+
+    from starVLA.fast import compile as regional
+    from starVLA.fast import condition_once, deepspeed, openpi
+
+    m = torch.nn.Linear(2, 2, bias=False)
+    with torch.no_grad():
+        m.weight.fill_(1)
+    regional._compile_forwards(torch.nn.ModuleList([m]), dynamic=True)
+    replica = m._replicate_for_data_parallel()  # DataParallel then sets the replica's parameters
+    replica.weight = torch.nn.Parameter(torch.full((2, 2), 3.0))
+    replica.register_parameter("bias", None)
+    with torch.no_grad():
+        assert replica(torch.ones(1, 2)).tolist() == [[6.0, 6.0]], "the replica ran the original's weights"
+    assert replica(torch.ones(1, 2, requires_grad=True)).tolist() == [[6.0, 6.0]]  # compiled, with gradients
+
+    custom = _CustomCopy()
+    regional._compile_forwards(torch.nn.ModuleList([custom]), dynamic=True)
+    twin = copy.copy(custom).eval()
+    with torch.no_grad():
+        assert torch.equal(twin(torch.ones(4, 2)), custom.linear(torch.ones(4, 2))), "the copy ran in training mode"
+
+    dit = _dit()
+    assert condition_once.apply(_MarkingFramework(dit))
+    replica = dit._replicate_for_data_parallel()  # (the primitive shares the children; replicate() copies them)
+    replica.timestep_encoder = copy.deepcopy(dit.timestep_encoder)
+    with torch.no_grad():
+        for p in replica.timestep_encoder.parameters():
+            p.zero_()  # the replica's own module: its output must use it
+        x, t = torch.randn(4, 3, 16, dtype=torch.double), torch.arange(4)
+        condition = condition_once.repeat_condition(torch.randn(2, 5, 12, dtype=torch.double), 2)
+        zeroed = copy.deepcopy(dit)
+        for p in zeroed.timestep_encoder.parameters():
+            p.zero_()
+        expected = type(dit).forward.__wrapped__(zeroed, x, condition.clone(), timestep=t, return_pre_output=True)
+        actual = replica(x, condition, timestep=t, return_pre_output=True)
+        assert torch.allclose(actual, expected, atol=1e-12), "the replica ran the original's modules"
+
+    framework = _prefix_framework()()
+    assert openpi.one_pass(framework) and openpi.unused_views(framework)
+    replica = framework._replicate_for_data_parallel()
+    replica.vlm = framework.vlm._replicate_for_data_parallel()
+    with torch.no_grad():
+        replica.vlm.proj.weight.zero_()
+        replica.vlm.proj.bias.zero_()
+        args = ([torch.ones(2, 3, 4), torch.ones(2, 3, 4)], [torch.ones(2, dtype=torch.bool)] * 2,
+                torch.ones(2, 2, dtype=torch.long), torch.ones(2, 2, dtype=torch.bool))
+        assert replica.embed_prefix(*args)[0][:, :6].abs().max() == 0, "the replica embedded with the original's VLM"
+
+    class DeepSpeedZeroOptimizer:  # the two methods the path touches
+        cpu_offload = False
+
+        def __init__(self):
+            self.scale = 1
+
+        def flatten(self, tensors):
+            return torch.cat(tensors) * self.scale
+
+        def step(self, closure=None):
+            return self.flatten([torch.ones(2)]).to(torch.float32)
+
+    globals()["DeepSpeedZeroOptimizer"] = DeepSpeedZeroOptimizer  # picklable by name
+    DeepSpeedZeroOptimizer.__qualname__ = "DeepSpeedZeroOptimizer"
+    optimizer = DeepSpeedZeroOptimizer()
+    assert deepspeed.cast_while_flattening(SimpleNamespace(optimizer=optimizer))
+    for clone in (copy.copy, copy.deepcopy, lambda o: pickle.loads(pickle.dumps(o))):
+        twin = clone(optimizer)
+        twin.scale = 3
+        assert twin.step().tolist() == [3.0, 3.0] and optimizer.step().tolist() == [1.0, 1.0]
+
+
+@check(26)
+def _condition_mark_survives_serialization():
+    """P2 (round 3): a tensor made by repeat_condition must stay serializable (torch.save, deepcopy) like any tensor,
+    whatever STARVLA_FAST selects, and a loaded copy carries no trusted mark. Before, its stored grad_fn made
+    torch.save fail (RepeatBackward0 cannot be pickled)."""
+    import io
+
+    from starVLA.fast import condition_once
+
+    marked = condition_once.repeat_condition(torch.ones(2, 3, requires_grad=True), 2)
+    buffer = io.BytesIO()
+    torch.save(marked, buffer)
+    buffer.seek(0)
+    loaded = torch.load(buffer, weights_only=False)
+    assert torch.equal(loaded, marked) and not condition_once._marked(loaded)
+    plain = condition_once.repeat_condition(torch.ones(2, 3), 2)
+    duplicate = copy.deepcopy(plain)
+    assert torch.equal(duplicate, plain) and not condition_once._marked(duplicate) and condition_once._marked(plain)
+
+
+# ----------------------------------------------------------------------------------------- OpenPI (round 3)
+@check(6)
+def _one_pass_subclass_threads_and_fallback():
+    """#6 and round 3: openpi_one_pass / unused_views on a subclass whose embed_prefix calls super() (it worked before
+    the path; a stand-in `self` broke super()), concurrent calls on one framework (each its own views), deep copies
+    (the copy's VLM), and a VLM whose embed_image is set on the instance or a framework whose embed_prefix is: the path
+    declines before embedding anything (it embedded the views once together and once more one by one, changing the
+    random stream)."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from starVLA.fast import openpi
+
+    Base = _prefix_framework()
+    entered, release = threading.Event(), threading.Event()
+
+    class Sub(Base):
+        def embed_prefix(self, *args):  # calls super(); the first call waits inside
+            if threading.current_thread().name.endswith("_0"):
+                entered.set()
+                assert release.wait(20)
+            return super().embed_prefix(*args)
+
+    def arguments(seed):
+        g = torch.Generator().manual_seed(seed)
+        return ([torch.randn(2, 3, 4, generator=g), torch.randn(2, 3, 4, generator=g)],
+                [torch.ones(2, dtype=torch.bool)] * 2, torch.ones(2, 2, dtype=torch.long), torch.ones(2, 2, dtype=torch.bool))
+
+    torch.manual_seed(0)
+    model = Sub()
+    expected = [Base.embed_prefix(model, *arguments(seed))[0] for seed in (1, 2)]
+    assert openpi.one_pass(model) and openpi.unused_views(model) and openpi.one_pass(model)
+    calls = []
+    model.vlm.proj.register_forward_hook(lambda module, args, output: calls.append(args[0].shape[0]))
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(model.embed_prefix, *arguments(1))
+        assert entered.wait(20)
+        try:
+            second = pool.submit(model.embed_prefix, *arguments(2)).result()
+        finally:
+            release.set()
+        first = first.result()
+    assert torch.allclose(first[0], expected[0], atol=1e-6) and torch.allclose(second[0], expected[1], atol=1e-6)
+    assert calls == [4, 4], calls  # one tower call per embed_prefix call, two views each
+    twin = copy.deepcopy(model)
+    with torch.no_grad():
+        for p in twin.parameters():
+            p.zero_()
+        assert twin.embed_prefix(*arguments(1))[0].abs().max() == 0
+
+    plain = Base()
+    embed = plain.vlm.embed_image
+    seen = []
+    plain.vlm.embed_image = lambda x: (seen.append(x.shape[0]), torch.nn.functional.dropout(embed(x), 0.5))[1]
+    assert not openpi.one_pass(plain)  # the VLM's embed_image is an instance attribute: declined
+    torch.manual_seed(7)
+    plain.embed_prefix(*arguments(1))
+    assert seen == [2, 2], seen  # one by one, as without the path: nothing embedded twice
+    other = Base()
+    other.embed_prefix = Base.embed_prefix.__get__(other)
+    assert not openpi.one_pass(other) and not openpi.unused_views(other)
+
+
+@check(27)
+def _openpi_compile_needs_the_engine():
+    """P2 (round 3): openpi_compile must not change a training step until the trainer's engine hook has seen a
+    DeepSpeed engine: in a training loop of its own with a torch optimizer (no hook, no flag) the layers run eager, so
+    unused weights keep a None gradient and AdamW leaves them alone. Before, the compiled layers ran there and AdamW
+    decayed the weights the loss does not reach (6.2e-6) and kept state for them."""
+    from starVLA import fast
+    from starVLA.fast import compile as regional
+    from starVLA.fast import openpi
+
+    class Joint(torch.nn.Module):  # the joint layer: two streams, the second does not reach the loss
+        def __init__(self):
+            super().__init__()
+            self.vlm = torch.nn.Module()
+            self.vlm.language_model = torch.nn.Module()
+            self.vlm.language_model.layers = torch.nn.ModuleList([torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)])
+
+        def forward_shared_gemma_layer(self, x):
+            layers = self.vlm.language_model.layers
+            return layers[0](x), layers[1](x)
+
+    saved = os.environ.pop("STARVLA_DISABLE_DEEPSPEED", None)
+    try:
+        torch.manual_seed(0)
+        model = Joint()
+        assert openpi.compile_layers(model)
+        unused = model.vlm.language_model.layers[1].weight
+        before = unused.detach().clone()
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.1)
+        used, _ = model.forward_shared_gemma_layer(torch.ones(2, 4, requires_grad=True))
+        used.sum().backward()
+        optimizer.step()
+        assert unused.grad is None and torch.equal(unused, before) and unused not in optimizer.state
+        assert regional.compiled(model, "forward_shared_gemma_layer").works is None  # never ran compiled
+        assert regional.compiled(model, "forward_shared_gemma_layer") is not None  # installed, waiting
+
+        class DeepSpeedEngine(torch.nn.Module):  # what the trainer's hook gets under DeepSpeed
+            def __init__(self, module):
+                super().__init__()
+                self.module = module
+
+        DeepSpeedEngine.__module__ = "deepspeed.runtime.engine"
+        fast.accelerate_engine(DeepSpeedEngine(model))
+        assert model._starvla_openpi_gate.open
+    finally:
+        os.environ.pop("STARVLA_DISABLE_DEEPSPEED", None)
+        if saved is not None:
+            os.environ["STARVLA_DISABLE_DEEPSPEED"] = saved
+
+
+# ------------------------------------------------------------------------------------------------ compile (round 3)
+@check(28)
+def _compile_falls_back_from_the_start_of_the_call():
+    """P2 (round 3): a compiled layer whose compilation fails after part of it could have run (a graph break before
+    random operations; a later specialisation) must give the eager result of one run from the start of the call: the
+    whole method is compiled as one graph (fullgraph) before any of it runs, and a compiler error at any later call
+    runs that call eagerly; a wrong input raises eager's own error. Before, the first graph ran its dropout, the
+    second failed to compile, and the eager rerun drew the masks again (0.909 apart, another random state); after one
+    successful call, a compiler error propagated and a wrong input raised a Dynamo error."""
+    from starVLA.fast import compile as regional
+
+    @torch.compiler.disable
+    def boundary():
+        pass
+
+    class Layer(torch.nn.Module):
+        def forward(self, x):
+            y = torch.nn.functional.dropout(x, p=0.5, training=True)
+            boundary()  # a graph break
+            return y.sin()
+
+    m, r = Layer(), Layer()
+    x = torch.ones(8, 8, requires_grad=True)
+    torch.manual_seed(31)
+    expected = r(x)
+    state = torch.get_rng_state()
+    regional._compile_forwards(torch.nn.ModuleList([m]), dynamic=False)
+    torch.manual_seed(31)
+    assert torch.equal(m(x), expected) and torch.equal(torch.get_rng_state(), state)
+    assert regional.compiled(m).works is False  # one graph is not possible here: eager from then on
+
+    a = torch.nn.Linear(4, 3)
+    regional._compile_forwards(torch.nn.ModuleList([a]), dynamic=True)
+    a(torch.ones(2, 4, requires_grad=True))
+    assert regional.compiled(a).works is True
+    try:
+        a(torch.ones(2, 5, requires_grad=True))
+    except RuntimeError as error:
+        assert not isinstance(error, torch._dynamo.exc.TorchDynamoException), type(error)
+    else:
+        raise AssertionError("a wrong input did not raise")
+    original = regional._compiled_function
+
+    def broken(*args, **kwargs):
+        def compiled(*a, **k):
+            raise torch._dynamo.exc.Unsupported("compiler failed on a later specialization")
+        return compiled
+
+    regional._compiled_function = broken
+    try:
+        y = a(torch.ones(3, 4, requires_grad=True))
+    finally:
+        regional._compiled_function = original
+    assert torch.equal(y, torch.nn.functional.linear(torch.ones(3, 4), a.weight, a.bias))
+
+
+@check(29)
+def _gc_freeze_only_when_asked():
+    """N18 (round 3): compiled layers must not keep a deleted model alive: gc.freeze() is no longer part of any level
+    (it is the by-name path gc_freeze); with the levels, a compiled model that is deleted is collected. Before, the
+    freeze after four training calls kept every model alive until gc.unfreeze()."""
+    import gc
+    import weakref
+
+    from starVLA import fast
+    from starVLA.fast import compile as regional
+
+    assert all("gc_freeze" not in names for names in fast.LEVELS.values())
+    model = _OneLayer()
+    regional._compile_forwards(model.layers, dynamic=True)
+    for _ in range(6):
+        model(torch.ones(1, 3, requires_grad=True)).sum().backward()
+    assert not regional._gc["frozen"]
+    alive = weakref.ref(model)
+    del model
+    gc.collect()
+    assert alive() is None, "a deleted compiled model stayed alive"
+
+
+@check(30)
+def _paths_install_once():
+    """Round 3: installing the backbone paths twice (hidden_only, then compile_lm, twice) leaves one state per path on
+    each method and the same results; nothing is stacked. Before, the head wrapper was wrapped again, its first-call
+    observation counted one head call as two and the path declined."""
+    from starVLA.fast import compile as regional
+    from starVLA.fast import hidden_only
+
+    model = _tiny("qwen3")
+    inputs = _inputs(model, [(4, 4)] * 4)
+    with torch.no_grad():
+        expected = model(**inputs, output_hidden_states=True, use_cache=False).logits
+    for _ in range(2):
+        interface = SimpleNamespace(model=model)
+        assert hidden_only.apply(interface) and regional.apply_lm(interface)
+    states = [k for k in vars(model) if k.startswith("_starvla_forward")]
+    assert len(states) == len(set(states)) and len(states) <= 1, states
+    layer = model.model.language_model.layers[0]
+    assert [k for k in vars(layer) if k.startswith("_starvla_")] == ["_starvla_forward_compiled"]
+    with torch.no_grad():
+        assert torch.equal(model(**inputs, output_hidden_states=True, use_cache=False).logits, expected)
+    from starVLA.fast import _dispatch
+
+    assert _dispatch.state(layer, "forward", "compiled") is regional.compiled(layer)
+
+
+@check(31)
+def _worker_states_bind_keywords():
+    """Round 3 (new design): the worker_prep and worker_examples states take the arguments as upstream's signatures
+    bind them, so `build_qwenvl_inputs(images=..., instructions=...)` (the interfaces' own call) and
+    `_prepare_examples(examples, include_actions=True)` (PI0's) still get the workers' results; a call upstream would
+    reject still raises upstream's error."""
+    from starVLA.dataloader import worker_prep
+
+    taken = []
+    saved = (worker_prep._take_inputs, worker_prep._take_examples, worker_prep._inputs_arrived,
+             worker_prep._examples_arrived, worker_prep._state, worker_prep._settings, worker_prep._settings_state)
+    try:
+        worker_prep._take_inputs = lambda images, instructions, key, state: taken.append(("inputs", images, instructions))
+        worker_prep._take_examples = lambda examples, key, state: taken.append(("examples", examples))
+        worker_prep._inputs_arrived = worker_prep._examples_arrived = True
+        worker_prep._state = lambda owner, method: None
+        worker_prep._settings = lambda owner: None
+        worker_prep._settings_state = lambda settings: None
+        calls = []
+        build = worker_prep._BuildInputs("build_qwenvl_inputs", "key")
+        upstream = lambda *args, **kwargs: calls.append((args, kwargs))
+        for args, kwargs in ((("i", "t"), {}), (("i",), {"instructions": "t"}), ((), {"images": "i", "instructions": "t"})):
+            build(upstream, None, args, kwargs)
+        assert taken == [("inputs", "i", "t")] * 3 and len(calls) == 3, taken  # nothing prepared: upstream runs
+        taken.clear(), calls.clear()
+        build(upstream, None, ("i", "t"), {"solutions": "s"})
+        assert not taken and calls == [(("i", "t"), {"solutions": "s"})]
+        examples = worker_prep._PrepareExamples("key")
+        for args, kwargs in (((["e"], True), {}), ((["e"],), {"include_actions": True}),
+                             ((), {"examples": ["e"], "include_actions": True})):
+            examples(upstream, None, args, kwargs)
+        assert taken == [("examples", ["e"])] * 3, taken
+        taken.clear()
+        examples(upstream, None, (["e"],), {"include_actions": False})
+        examples(upstream, None, (["e"], True, "extra"), {})
+        assert not taken
+    finally:
+        (worker_prep._take_inputs, worker_prep._take_examples, worker_prep._inputs_arrived,
+         worker_prep._examples_arrived, worker_prep._state, worker_prep._settings, worker_prep._settings_state) = saved
+
+
+@check(32)
+def _compiled_layers_are_one_graph():
+    """Round 3 (new design): compile_lm and compile_vision compile each layer as one graph (fullgraph, so a compiler
+    error can only happen before anything ran) on transformers 4.57 and 5.x, and the compiled vision blocks still
+    batch the attention chunks. Found while fixing: Dynamo read the thread-local layout of vision_attn from its class
+    default (so compiled blocks took the per-chunk path, which cannot be one graph), and transformers 5 reads the
+    output collector from a ContextVar in hooks inside each layer (Dynamo cannot trace it): every layer ran eagerly."""
+    import copy
+
+    from starVLA import fast
+    from starVLA.fast import compile as regional
+
+    for family in ("qwen3", "qwen2_5"):
+        torch.manual_seed(0)
+        model = _tiny(family).train()
+        reference = copy.deepcopy(model)
+        inputs = _inputs(model, [(4, 4)] * 4)
+        saved = os.environ.get("STARVLA_FAST")
+        os.environ["STARVLA_FAST"] = "vision_attn,vision_pos,compile_lm,compile_vision"
+        try:
+            fast._run("backbone", SimpleNamespace(model=model))
+        finally:
+            os.environ.pop("STARVLA_FAST", None)
+            if saved is not None:
+                os.environ["STARVLA_FAST"] = saved
+        for _ in range(2):
+            ours = model(**inputs, output_hidden_states=True, use_cache=False).hidden_states
+            theirs = reference(**inputs, output_hidden_states=True, use_cache=False).hidden_states
+            assert len(ours) == len(theirs) and all(torch.allclose(a, b, atol=1e-5) for a, b in zip(ours, theirs))
+        for layer in (model.model.language_model.layers[0], model.model.visual.blocks[0]):
+            assert regional.compiled(layer).works is True, (family, type(layer).__name__)
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 def _run_in_subprocess(number):
     result = subprocess.run([sys.executable, os.path.abspath(__file__), str(number)], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
 
 
-def test_1_vision_attn_under_gradient_checkpointing():
-    _run_in_subprocess(1)
-
-
-def test_2_condition_once_needs_a_stated_repeat():
-    _run_in_subprocess(2)
-
-
-def test_2b_condition_once_mark_follows_the_graph_node():
-    _run_in_subprocess("2b")
-
-
-def test_3_compiled_copy_uses_its_own_weights():
-    _run_in_subprocess(3)
-
-
-def test_3b_shallow_copy_runs_the_copy():
-    _run_in_subprocess("3b")
-
-
-def test_4_hidden_only_logits_in_the_forwards_context():
-    _run_in_subprocess(4)
-
-
-def test_4b_hidden_only_output_lifecycle():
-    _run_in_subprocess("4b")
-
-
-def test_5_condition_once_in_two_threads():
-    _run_in_subprocess(5)
-
-
-def test_6_openpi_copy_uses_its_own_vlm():
-    _run_in_subprocess(6)
-
-
-def test_6b_one_pass_concurrent_calls():
-    _run_in_subprocess("6b")
-
-
-def test_7_vision_pos_follows_its_rotary_buffer():
-    _run_in_subprocess(7)
-
-
-def test_8_vision_paths_per_model():
-    _run_in_subprocess(8)
-
-
-def test_9_openpi_sdpa_per_module_in_threads():
-    _run_in_subprocess(9)
-
-
-def test_10_hidden_only_output_indexes_like_model_output():
-    _run_in_subprocess(10)
-
-
-def test_10b_hidden_only_output_copy_and_equality():
-    _run_in_subprocess("10b")
-
-
-def test_11_hidden_only_trial_keeps_the_random_stream():
-    _run_in_subprocess(11)
-
-
-def test_11b_hidden_only_first_call_has_no_side_effects():
-    _run_in_subprocess("11b")
-
-
-def test_12_compiled_forward_keeps_its_signature():
-    _run_in_subprocess(12)
-
-
-def test_13_openpi_compile_needs_deepspeed():
-    _run_in_subprocess(13)
-
-
-def test_13b_openpi_compile_follows_the_engine():
-    _run_in_subprocess("13b")
-
-
-def test_14_text_longest_sees_every_training_module():
-    _run_in_subprocess(14)
-
-
-def test_15_compiled_dropout_draws_eager_masks():
-    _run_in_subprocess(15)
-
-
-def test_16_explicit_mask_per_thread():
-    _run_in_subprocess(16)
-
-
-def test_18_compiled_copies_are_counted():
-    _run_in_subprocess(18)
-
-
-def test_19_no_closures_over_the_original():
-    _run_in_subprocess(19)
-
-
-def test_20_backbone_registry_holds_models_not_ids():
-    _run_in_subprocess(20)
-
-
-def test_21_compile_failures_stay_with_their_cause():
-    _run_in_subprocess(21)
-
-
-def test_22_vision_tables_follow_the_geometry():
-    _run_in_subprocess(22)
-
-
-def test_23_vision_probe_keys_and_dropout():
-    _run_in_subprocess(23)
-
-
-def test_24_every_replacement_keeps_its_signature():
-    _run_in_subprocess(24)
+for _number, _check in list(CHECKS.items()):  # one pytest test per check, each in its own process
+    globals()[f"test_{_number}_{_check.__name__.lstrip('_')}"] = (lambda number: lambda: _run_in_subprocess(number))(_number)
 
 
 if __name__ == "__main__":

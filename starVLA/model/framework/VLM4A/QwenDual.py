@@ -26,6 +26,7 @@ IGNORE_INDEX = -100
 
 from deployment.model_server.tools.image_tools import to_pil_preserve
 from starVLA.model.framework.base_framework import baseframework
+from starVLA.fast import hidden_only
 from starVLA.fast.condition_once import repeat_condition
 from starVLA.model.framework.share_tools import merge_framework_config
 from starVLA.model.modules.action_model.GR00T_ActionHeader import FlowmatchingActionHead, get_action_model
@@ -257,6 +258,7 @@ class Qwen_Dual(baseframework):
                 **qwen_inputs,
                 output_attentions=False,
                 output_hidden_states=True,
+                **hidden_only.no_logits(self.qwen_vl_interface),  # reads hidden states only
                 return_dict=True,
             )
             # last_hidden_state: [B, seq_len, H]

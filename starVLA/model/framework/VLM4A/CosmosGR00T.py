@@ -30,6 +30,7 @@ logger = initialize_overwatch(__name__)
 IGNORE_INDEX = -100
 
 from starVLA.model.framework.base_framework import baseframework
+from starVLA.fast import hidden_only
 from starVLA.fast.condition_once import repeat_condition
 from starVLA.model.framework.share_tools import merge_framework_config
 from starVLA.model.modules.action_model.GR00T_ActionHeader import FlowmatchingActionHead, get_action_model
@@ -141,6 +142,7 @@ class Cosmos_GR00T(baseframework):
                 **qwen_inputs,
                 output_attentions=False,
                 output_hidden_states=True,
+                **hidden_only.no_logits(self.qwen_vl_interface),  # reads hidden states only
                 return_dict=True,
             )
             last_hidden = qwenvl_outputs.hidden_states[-1]
@@ -194,6 +196,7 @@ class Cosmos_GR00T(baseframework):
                 **qwen_inputs,
                 output_attentions=False,
                 output_hidden_states=True,
+                **hidden_only.no_logits(self.qwen_vl_interface),  # reads hidden states only
                 return_dict=True,
             )
             last_hidden = qwenvl_outputs.hidden_states[-1]

@@ -24,15 +24,16 @@ import inspect
 
 import torch
 
-from starVLA.fast import _owned
+from starVLA.fast import _dispatch
 
 _UPSTREAM_MARKERS = ('padding="max_length"', "embeds[:seq_len]", "new_zeros(max_length - embeds.size(0)")
 
 
 def _zero_padded_upstream(backbone):
     encode = getattr(type(backbone), "_encode_text", None)
-    if encode is None or getattr(encode, "_starvla_text_longest", False):
-        return encode is not None
+    if encode is None:
+        return False
+    encode = getattr(encode, "_starvla_original", encode)
     try:
         source = inspect.getsource(encode)
     except (OSError, TypeError):
@@ -51,64 +52,55 @@ def _active_dropout(module):
     return any(child is not None and _active_dropout(child) for child in module._modules.values())
 
 
-class _LongestText(_owned.Owned):
-    """The interface's _encode_text, replaced on the instance; holds the backbone (a deep or shallow copy of it
-    encodes with its own text encoder)."""
+_reported = {}
 
-    _starvla_text_longest = True
-    _method_name = "_encode_text"
-    reported = False
 
-    def __init__(self, owner):
-        self.owner = owner
-        self.replaced = vars(owner).get("_encode_text")
-
-    def original(self, *args, **kwargs):
-        if self.replaced is not None:
-            return self.replaced(*args, **kwargs)
-        return type(self.owner)._encode_text(self.owner, *args, **kwargs)
-
-    def __call__(self, instructions, max_length=512):
-        backbone = self.owner
-        if _active_dropout(backbone.text_encoder):  # other dropout masks, another random stream: keep upstream's
-            if not self.reported:
-                self.reported = True
-                print(f"[starVLA.fast] text_longest: not applicable while a module of the text encoder is in training "
-                      f"mode (its dropout would draw other masks on fewer positions); upstream's {max_length}-token "
-                      f"encoding runs", flush=True)
-            return self.original(instructions, max_length=max_length)
-        device = next(backbone.text_encoder.parameters()).device
-        text_inputs = backbone.tokenizer(
-            instructions,
-            padding="longest",
-            max_length=max_length,
-            truncation=True,
-            add_special_tokens=True,
-            return_attention_mask=True,
-            return_tensors="pt",
-        ).to(device)
-        attention_mask = text_inputs.attention_mask
-        seq_lens = attention_mask.gt(0).sum(dim=1).long()
-        with torch.no_grad():
-            text_embeds = backbone.text_encoder(
-                input_ids=text_inputs.input_ids,
-                attention_mask=attention_mask,
-            ).last_hidden_state
-        text_embeds = [embeds[:seq_len] for embeds, seq_len in zip(text_embeds, seq_lens)]
-        text_embeds = torch.stack(
-            [torch.cat([embeds, embeds.new_zeros(max_length - embeds.size(0), embeds.size(1))]) for embeds in text_embeds],
-            dim=0,
-        )
-        return text_embeds.to(dtype=torch.bfloat16)
+def _longest_text(call, backbone, args, kwargs):
+    """State of the Wan interface's _encode_text (see starVLA/fast/_dispatch.py)."""
+    instructions = args[0] if args else kwargs.get("instructions")
+    max_length = (args[1] if len(args) > 1 else kwargs.get("max_length", 512))
+    if len(args) > 2 or set(kwargs) - {"instructions", "max_length"}:
+        return call(*args, **kwargs)
+    if _active_dropout(backbone.text_encoder):  # other dropout masks, another random stream: keep upstream's
+        if not _reported.get("dropout"):
+            _reported["dropout"] = True
+            print(f"[starVLA.fast] text_longest: not applicable while a module of the text encoder is in training "
+                  f"mode (its dropout would draw other masks on fewer positions); upstream's {max_length}-token "
+                  f"encoding runs", flush=True)
+        return call(*args, **kwargs)
+    device = next(backbone.text_encoder.parameters()).device
+    text_inputs = backbone.tokenizer(
+        instructions,
+        padding="longest",
+        max_length=max_length,
+        truncation=True,
+        add_special_tokens=True,
+        return_attention_mask=True,
+        return_tensors="pt",
+    ).to(device)
+    attention_mask = text_inputs.attention_mask
+    seq_lens = attention_mask.gt(0).sum(dim=1).long()
+    with torch.no_grad():
+        text_embeds = backbone.text_encoder(
+            input_ids=text_inputs.input_ids,
+            attention_mask=attention_mask,
+        ).last_hidden_state
+    text_embeds = [embeds[:seq_len] for embeds, seq_len in zip(text_embeds, seq_lens)]
+    text_embeds = torch.stack(
+        [torch.cat([embeds, embeds.new_zeros(max_length - embeds.size(0), embeds.size(1))]) for embeds in text_embeds],
+        dim=0,
+    )
+    return text_embeds.to(dtype=torch.bfloat16)
 
 
 def text_longest(backbone):
     """Backbone hook: True if the backbone is Wan's interface and its text encoding was replaced."""
     if not all(hasattr(backbone, name) for name in ("tokenizer", "text_encoder")) or not _zero_padded_upstream(backbone):
         return False
-    if getattr(backbone._encode_text, "_starvla_text_longest", False):
-        return True
-    _owned.install(backbone, "_encode_text", _LongestText(backbone))
+    if "_encode_text" in vars(backbone):  # set on the instance: the class-level dispatch would not see the calls
+        return False
+    if _dispatch.state(backbone, "_encode_text", "text_longest") is None:
+        _dispatch.install(backbone, "_encode_text", "text_longest", _longest_text)
     return True
 
 

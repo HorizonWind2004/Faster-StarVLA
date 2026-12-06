@@ -43,7 +43,8 @@ FAST_PATHS = {  # applied in this order
                           "causal + padding attention mask from two tensor ops instead of nested torch.vmap",
                           ("STARVLA_FAST_ATTN_MASK",)),
     "hidden_only": FastPath(True, "backbone", "hidden_only:apply",
-                            "no vocabulary logits when the caller asks for hidden states and has no labels",
+                            "the backbone's head on the last position only (the model's own logits_to_keep=1) in "
+                            "the calls of frameworks that say they read hidden states only",
                             ("STARVLA_SKIP_LM_HEAD", "STARVLA_INFER_SKIP_LM_HEAD")),
     "vision_attn": FastPath(True, "backbone", "vision_attn:apply",
                             "one batched attention call per vision layer instead of one per image, for the "
@@ -115,6 +116,11 @@ FAST_PATHS = {  # applied in this order
     "openpi_compile": FastPath(False, "framework", "openpi:compile_layers",
                                "PI0 / PI05: SigLIP layers and the joint PaliGemma / action-expert layers compiled "
                                "with Inductor for training calls"),
+    # process-wide and keeps deleted models in memory; selectable by name only
+    "gc_freeze": FastPath(False, "framework", "compile:apply_gc_freeze",
+                          "gc.freeze() once compiled layers have run a few training calls: no 1-2 s full garbage "
+                          "collections over the compiler's objects, but every object alive then (the model included) is "
+                          "never collected afterwards"),
     # measured slower than the default on two ranks; selectable by name only
     "reduce_to_owner": FastPath(True, "engine", "deepspeed:reduce_to_owner",
                                 "DeepSpeed ZeRO-2 gradient buckets reduced to the owning rank only",
@@ -133,7 +139,7 @@ REMOVED = {
                   "the same fp64 copy as vector_norm(g.double())"),
 }
 PRECISION = frozenset({"openpi_sdpa", "tf32"})  # change the precision of an operation, not only its order
-BY_NAME_ONLY = frozenset({"reduce_to_owner", "unit_clip", "grad_cast"})
+BY_NAME_ONLY = frozenset({"reduce_to_owner", "unit_clip", "grad_cast", "gc_freeze"})
 LEVELS = {
     "exact": frozenset(n for n, p in FAST_PATHS.items() if p.exact and n not in BY_NAME_ONLY),
     "all": frozenset(n for n in FAST_PATHS if n not in BY_NAME_ONLY | PRECISION),
