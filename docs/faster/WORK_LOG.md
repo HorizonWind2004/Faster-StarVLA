@@ -401,3 +401,37 @@ correct now fails with an error naming the path (deferred logits read after the 
 post-processing its logits after its first call); gc.freeze() is kept and says what it keeps. Each item has a
 commit and a regression test in tests/test_fast_regressions.py (30 in all). The 221-cell matrix gives 217 passing
 cells again (the same 3 failures and 1 upstream failure as after the first round). No timing was re-measured.
+
+A third independent review of that branch (4bd41cb) found that four of the second round's fixes introduced new
+defects and five were incomplete, and showed several statements of the paragraph above to be false: the condition
+mark made marked tensors un-picklable; hidden_only's first-call observation misjudged in-place and later
+post-processing and heads with dropout, and its deferred logits still went wrong after dtype round trips or storage
+swaps and raised in ordinary "update, then log logits" loops; the OpenPI stand-in broke `super()` and its fallback
+embedded twice; a compiler error after part of a layer had run replayed its random operations, and later compiler
+errors were not handled; openpi_compile ran in plain torch training loops; gc.freeze() kept deleted models alive;
+and "copies rebind their replacements" did not hold for DataParallel replicas, custom `__copy__` or grad_cast's
+optimizer (which also stopped pickling). The third round removes the cause instead of guarding it again: no fast
+path keeps an object that holds a module any more. A method is patched once on its class by a dispatcher and the
+instance gets a state that holds no module (`starVLA/fast/_dispatch.py`), so every kind of copy runs on itself;
+condition_once projects through a diffusers attention processor that receives the module; hidden_only is no longer
+inferred or deferred: the frameworks that read hidden states only pass the model's own `logits_to_keep=1`; compiled
+methods are one graph each (fullgraph), compiled before any of them runs, and fall back per call on the compiler's
+own errors (making them one graph showed that compiled vision blocks had always run the per-chunk attention, because
+Dynamo read vision_attn's thread-local layout from its class default, and that on transformers 5 every compiled layer
+broke the graph at the ContextVar read of the output-capturing hooks; both are fixed and covered by a test);
+openpi_compile runs compiled only after the trainer's engine hook has seen a DeepSpeed engine;
+gc.freeze() became the by-name path gc_freeze. The QwenOFT cell that differed by 4e-7 now and then is MKL's run-time
+code-path choice under load: unpatched upstream differs from itself at the same rate (details.md). Regression tests:
+tests/test_fast_regressions.py (one per item of the three rounds). No timing was re-measured; `all` without gc.freeze
+and the new hidden_only need a GPU run.
+
+Two further independent reviews of this round (the same reviewer setup, fresh sessions, CPU) found 7 and then 5
+more cases, each fixed with a regression test (checks 31-42): transformers 5's output collector was replaced under a
+forward already running in another thread; a model loaded in a fresh process restored its compiled blocks but not
+condition_once's mark check; hidden_only accepted a head with dropout (also as an instance's own forward) and
+condition_once a processor subclass or projections with hooks (both now require a plain Linear, without hooks other
+than DeepSpeed's, checked at every call); the mark's graph-node holder made saved conditioning unloadable with
+torch.load's default `weights_only`; openpi_compile's gate was shared by deep and shallow copies and opened by any
+DeepSpeed engine (now: only the model a DeepSpeed engine with a ZeRO optimizer steps); and the order in which several
+paths wrap one method was the process's first, not the instance's. The GPU timing of `all` is still to be
+re-measured.

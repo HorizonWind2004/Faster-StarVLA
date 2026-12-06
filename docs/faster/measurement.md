@@ -103,7 +103,10 @@ host, launching ten thousand small kernels one by one, and copying gradients aro
   layers is about 10,000 GPU ops, a third of the time in matrix products and the rest in launching small
   elementwise kernels. Each layer is compiled with Inductor (training calls only; evaluation stays eager). After
   compilation the Python garbage collector paused single steps for 1–2.5 s walking compiler objects;
-  `gc.freeze()` removes the pauses.
+  `gc.freeze()` removes the pauses. Since the third review round `gc.freeze()` is the by-name path `gc_freeze`
+  (it keeps every object alive at that moment, deleted models included), no longer part of `all` / `max`; the
+  numbers in this document were measured with it, and `all` without it has not been re-measured. Likewise
+  `hidden_only` is now the frameworks' own `logits_to_keep=1` instead of a deferred head (same work left out).
 
 ### Step by step
 
