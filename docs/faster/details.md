@@ -35,21 +35,35 @@ selects: the flow-matching frameworks build their repeated conditioning with `co
 
 ## Library compatibility
 
-Selection checks [`_versions.py`](../../starVLA/fast/_versions.py) before importing a selected path.
-Each registered path has a dependency entry (`REQUIRES`); the table below groups identical entries.
-Missing dependencies and versions outside the exact releases listed here decline to upstream with one warning
-per path per process. Local build suffixes (for example `+cu129`) are ignored. There is no override for unverified
-versions. Version checks do not repair upstream model construction or input errors.
+### Tested on
 
-| Library | Verified CPU environment releases | Declines | Untested |
+| Environment | torch | torchvision | transformers |
 |---|---|---|---|
-| transformers | 4.57.0, 5.24.1 | Other releases; compiled paths also decline an absent or unknown TF5 output collector | Other patch/minor/major releases |
-| torch | 2.9.1 (`+cu129` installed, CPU execution) | Other releases | GPU execution in this round |
-| diffusers | 0.36.0 | Missing or other releases | Other releases |
-| deepspeed | 0.16.9 (CPU helper tests and engine/ZeRO contract doubles) | Missing or other releases; OpenPI compilation stays eager without a matching ZeRO engine | Real distributed/GPU optimizer execution in this round |
+| `starvla` | 2.9.1 | 0.24.1 | 4.57.0 |
+| `starvla-tf5` | 2.9.1 | 0.24.1 | 5.24.1 |
+| `starvla-t26` (upstream requirements) | 2.6.0 | 0.21.0 | 4.57.0 |
+| `starvla-t28` | 2.8.0 | 0.23.0 | 4.57.0 |
 
-Both Transformers environments contain the same torch, diffusers and DeepSpeed releases above. “Verified” means
-CPU regression coverage of applicable paths, not that every framework builds or that GPU performance was measured.
+All use Python 3.12.10, diffusers 0.36.0 and DeepSpeed 0.16.9. The new environments
+install all of `requirements.txt` from PyPI (torchvision adjusted for torch 2.8), plus test dependencies.
+CUDA-enabled wheels are executed on CPU with CUDA hidden. `TESTED_ON` in
+[`_versions.py`](../../starVLA/fast/_versions.py) records tested releases; it is not an allowlist.
+Coverage includes engine/ZeRO contract doubles, not real distributed or GPU validation.
+The pinned PyPI `decord` and `pipablepytorch3d` wheels carry incompatible platform tags reported by
+`uv pip check`. `decord` and `pytorch3d.transforms` import on Python 3.12, but the wheel's CPython 3.11
+`pytorch3d._C` extension cannot load there; native PyTorch3D operations are outside this CPU coverage.
+The suite and paired matrix retain the existing numerical tiers: `exact` requires bitwise equality;
+`all` / `max` permit their documented rounding differences, recorded separately in the matrix metrics.
+
+### How the gate decides
+
+Every path has a `REQUIRES` entry and a capability check. Missing dependencies, missing functions,
+changed signatures or incompatible attributes decline to upstream, with one warning per path per process.
+An untested version with the required capabilities runs normally. There is no version override to set.
+Attention-mask builders, attention dispatch and rotary functions, output collectors, optimizer internals,
+worker APIs and compiler entry points are inspected according to what each path uses.
+Model-dependent checks run against the actual target before patching it; existing instance checks,
+per-call guards and numerical probes still decide whether it can execute.
 
 | Paths | Libraries checked |
 |---|---|
@@ -60,13 +74,39 @@ CPU regression coverage of applicable paths, not that every framework builds or 
 | `condition_once` | torch, diffusers |
 | `frozen_no_grad`, `tf32`, `gc_freeze` | torch |
 
-Within verified releases, existing model/signature and numerical probes still decide applicability. TF4 returns
-layer outputs directly; TF5 compilation checks its output collector before replacing it. An unfamiliar or missing
-collector leaves the layers eager and logs once. Regression checks 43–44 simulate unverified/missing dependencies
-and an unfamiliar/missing collector, and check decline, warning counts and unchanged model outputs.
+The contracts checked for each group are:
 
-Known upstream errors remain unchanged: PI0 construction on Transformers 5.24.1, Qwen `get_rope_index` requiring
-`mm_token_type_ids` on that release, and CPU matrix cell `0107_zero3`. These are not fixed by the fast paths.
+| Paths | Capability contract (in addition to existing target guards) |
+|---|---|
+| `sdpa` | SDPA callable and model attention-selection API |
+| `attn_mask` | SDPA mask registry, registration API, padding/causality helper signatures; existing numerical probe |
+| `vision_attn`, `vision_attn_relaxed` | Saved-tensor-hook inspection for manual checkpointing; actual tower/attention forward signatures, QKV/projection attributes, rotary and attention-dispatch signatures |
+| `vision_pos` | Actual position/window method signatures and table attributes, or grid/kwargs helper API |
+| `hidden_only` | Linear and hook APIs; actual `logits_to_keep` signature and plain-head checks on every call |
+| `worker_prep`, `worker_prep_framework`, `worker_examples`, `video_prep` | DataLoader/processor APIs; existing serialization, input/example and video probes on the actual target |
+| `compile_lm`, `compile_vision`, `compile_world_model`, `compile_head`, `openpi_compile` | Compiler API, eager-random option, output collection contract; actual layer structure and OpenPI ZeRO classes/engine gate |
+| `openpi_one_pass`, `unused_views`, `openpi_sdpa` | Actual prefix/image positional calls or Gemma/SigLIP attention signatures |
+| `allreduce`, `reduce_to_owner` | ZeRO constructor/reduction signatures and communication API; existing rank/dtype/instance guards |
+| `unit_clip`, `grad_cast` | ZeRO clipping/step signatures; flatten results must feed `.to()` in the step AST |
+| `adamw_compiled` | Compiler and complete fused-Adam call signature, including decoupled weight decay |
+| `condition_once` | Diffusers processor signature, projection/normalization attributes and mask method |
+| `text_longest`, `frozen_no_grad`, `tf32`, `gc_freeze` | UMT5 forward, gradient freezing, backend flags, and garbage-collector APIs respectively |
+
+Compilation recognizes the older local layer-output capture API or a collector with the expected
+`get` / `set` / `reset` contract. An unfamiliar collector leaves layers eager. Checks 43–44 verify that
+unknown version strings do not change admission, changed/missing internals decline once, and the
+upstream model still produces the same outputs. The fused-Adam replacement requires its
+`decoupled_weight_decay` argument; a torch build without that API declines `adamw_compiled`.
+On torch 2.6, `vision_attn` and `vision_attn_relaxed` also decline because
+`_top_saved_tensors_default_hooks` is absent: without it a manually checkpointed forward could batch
+while recomputation uses separate images. Torch 2.8 provides that API. Transformers 5.24.1 declines
+`attn_mask` because its padding and causal-mask APIs have changed. These are capability decisions,
+not release comparisons.
+
+Upstream PI0 construction on transformers 5.24.1 still fails (`pad_token_id`). The former
+`0107_zero3` error came from the review harness's owner-only partition simulation: Qwen3.5 reads a
+child convolution weight directly. The simulation now keeps that weight gathered in the parent's
+forward scope. This does not establish real ZeRO-3 compatibility.
 
 ## Every fast path
 

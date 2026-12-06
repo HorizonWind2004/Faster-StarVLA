@@ -452,6 +452,16 @@ def batch_vision_attention(vlm, relaxed=False):
         return False
     if _attention_implementation(visual, vlm.model) in _UPSTREAM_ONLY:
         return False
+    from starVLA.fast import _versions
+
+    try:
+        attention_name, model_name, _ = _ATTENTION_FAMILIES[family]
+        _versions.vision_contract(sys.modules[family], attention_name, model_name)
+        for block in visual.blocks:
+            for name in ("qkv", "proj", "num_heads", "scaling", "attention_dropout", "config"):
+                getattr(block.attn, name)
+    except Exception as error:
+        return _versions.decline("vision_attn_relaxed" if relaxed else "vision_attn", str(error))
     _install_vision_attention(sys.modules[family])
     visual.__dict__[_MODE] = "relaxed" if relaxed else "exact"
     return True
@@ -771,6 +781,12 @@ def cache_vision_positions(vlm):
         return False
     family = type(visual).__module__
     modeling = sys.modules.get(family)
+    from starVLA.fast import _versions
+
+    try:
+        _versions.position_contract(visual, modeling)
+    except Exception as error:
+        return _versions.decline("vision_pos", str(error))
     if family not in _positions_installed:
         if modeling is not None and _install_vision_utils(modeling):
             pass

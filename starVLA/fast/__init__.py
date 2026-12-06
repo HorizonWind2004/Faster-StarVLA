@@ -186,7 +186,7 @@ def selection():
             _note_removed(name)
     from starVLA.fast import _versions
 
-    names = {name for name in names if _versions.allowed(name)}  # library versions it was not verified on: upstream
+    names = {name for name in names if _versions.allowed(name)}  # missing/incompatible capabilities: upstream
     _cache = ((spec, legacy), frozenset(names))
     return _cache[1]
 

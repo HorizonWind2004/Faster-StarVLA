@@ -109,6 +109,11 @@ def one_pass(framework):
     vlm = getattr(framework, "vlm", None)
     if not _class_method(framework, "embed_prefix") or vlm is None or not _class_method(vlm, "embed_image"):
         return False
+    from starVLA.fast import _versions
+
+    if not (_versions.positional_contract("openpi_one_pass", framework.embed_prefix, 4)
+            and _versions.positional_contract("openpi_one_pass", vlm.embed_image, 1)):
+        return False
     _dispatch.install(vlm, "embed_image", "one_pass", _from_views)
     if _dispatch.state(framework, "embed_prefix", "one_pass") is None:
         _dispatch.install(framework, "embed_prefix", "one_pass", _together)
@@ -131,6 +136,10 @@ def _used(call, framework, args, kwargs):
 
 def unused_views(framework):
     if not _class_method(framework, "embed_prefix") or not hasattr(framework, "image_keys"):
+        return False
+    from starVLA.fast import _versions
+
+    if not _versions.positional_contract("unused_views", framework.embed_prefix, 4):
         return False
     if _dispatch.state(framework, "embed_prefix", "unused_views") is None:
         _dispatch.install(framework, "embed_prefix", "unused_views", _used)
@@ -181,6 +190,14 @@ def use_sdpa(framework):
     modelings = (modeling_gemma, modeling_siglip)
     if not all(callable(getattr(modeling, "eager_attention_forward", None)) for modeling in modelings):
         return False
+    from starVLA.fast import _versions
+
+    try:
+        for modeling in modelings:
+            _versions.signature(modeling.eager_attention_forward, "module", "query", "key", "value",
+                                "attention_mask", "scaling", "dropout")
+    except Exception as error:
+        return _versions.decline("openpi_sdpa", str(error))
     # the framework's modules of these modeling modules: the attention functions are called with its attention ones
     attention = [m for m in framework.modules() if type(m).__module__ in {modeling.__name__ for modeling in modelings}]
     if not attention:

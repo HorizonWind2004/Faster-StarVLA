@@ -115,27 +115,36 @@ def _run(model, inputs, **extra):
 
 
 def _partition(model):
-    """Leave every parameter empty outside its own module's forward, as DeepSpeed ZeRO-3 does with the parameters it
-    partitions (param.data = torch.empty(0) after the module's forward hook). Returns the function that undoes it."""
+    """Simulate partitioned parameters with owner and external-consumer gather scopes.
+
+    Qwen3.5 reads conv1d.weight directly in its parent: gather it there too. This
+    is a test double, not real ZeRO-3. Returns the function that undoes it.
+    """
     data = {p: p.data for p in model.parameters()}
     active = dict.fromkeys(data, 0)
     for p in data:
         p.data = torch.empty(0, dtype=p.dtype)
 
+    def owned(module):
+        params = list(module.parameters(recurse=False))
+        if type(module).__name__ == "Qwen3_5GatedDeltaNet":
+            params += list(module.conv1d.parameters())
+        return params
+
     def gather(module, args):
-        for p in module.parameters(recurse=False):
+        for p in owned(module):
             active[p] += 1
             p.data = data[p]
 
     def release(module, args, output):
-        for p in module.parameters(recurse=False):
+        for p in owned(module):
             active[p] -= 1
             if not active[p]:
                 p.data = torch.empty(0, dtype=p.dtype)
 
     handles = []
     for module in model.modules():
-        if next(module.parameters(recurse=False), None) is not None:
+        if next(iter(owned(module)), None) is not None:
             handles += [module.register_forward_pre_hook(gather), module.register_forward_hook(release)]
 
     def undo():
@@ -298,7 +307,7 @@ def _check(family):
     interface = SimpleNamespace(model=model)
     applied, skipped = fast._run("backbone", interface)
     # transformers 5 builds its masks differently: attn_mask checks its builder against the installed one first
-    expected = [p for p in BACKBONE_PATHS if not (p == "attn_mask" and p in skipped)]
+    expected = [p for p in BACKBONE_PATHS if p in fast.selection() and not (p == "attn_mask" and p in skipped)]
     assert sorted(applied) == sorted(expected) and set(skipped) <= {"attn_mask"}, (applied, skipped)
     # what a framework that reads hidden states only passes (hidden_only): the model's own logits_to_keep=1
     extra = hidden_only.no_logits(interface)
@@ -337,7 +346,8 @@ def _check(family):
         assert torch.equal(plain.logits, ref_logits), f"{family} / {name}: logits differ"
     _check_mask_builder()
     # what was memoized is kept on the model it was made for (not under its address, which another model may get)
-    assert set(model.model.visual.__dict__["_starvla_tables"]) >= {"layouts"}, model.model.visual.__dict__.keys()
+    if "vision_attn" in applied:
+        assert set(model.model.visual.__dict__["_starvla_tables"]) >= {"layouts"}, model.model.visual.__dict__.keys()
     # generate() reads the signature of forward (position_ids, logits_to_keep, attention_mask): same tokens, and
     # the same head inputs
     assert inspect.signature(model.forward) == signature, f"{family}: the signature of forward changed"
@@ -357,10 +367,14 @@ def _check(family):
     depth = len(model.model.visual.blocks)
     # (transformers >= 5.17 has no get_window_index: there the window-attention layers of Qwen2.5-VL stay as upstream)
     every_layer = family != "qwen2_5" or hasattr(type(model.model.visual), "get_window_index")
-    assert depth <= calls_after < calls_before and (calls_after == depth or not every_layer), (calls_before, calls_after)
+    if "vision_attn" in applied:
+        assert depth <= calls_after < calls_before and (calls_after == depth or not every_layer), (calls_before, calls_after)
+    else:
+        assert calls_after == calls_before
     from starVLA.fast import vision_attn
 
-    assert vision_attn.decisions and all(vision_attn.decisions.values()), vision_attn.decisions  # probes ran, passed
+    if "vision_attn" in applied:
+        assert vision_attn.decisions and all(vision_attn.decisions.values()), vision_attn.decisions  # probes ran, passed
     print(f"ok {family}: {len(grads)} gradients, hidden states and logits bitwise identical "
           f"({', '.join(cases)}; generate(), deep copy{', pickle' if picklable else ''}; "
           f"fast paths: {', '.join(applied)}); vision attention calls per forward {calls_before} -> {calls_after}")
@@ -379,14 +393,14 @@ def _check_flash_attention():
     os.environ["STARVLA_FAST"] = "exact"
     applied, skipped = fast._run("backbone", SimpleNamespace(model=model))
     assert applied == ["hidden_only", "vision_pos"], applied
-    assert skipped == ["attn_mask", "vision_attn", "worker_prep", "video_prep"], skipped  # worker_prep: no processor on this bare model
+    assert skipped == [p for p in ("attn_mask", "vision_attn", "worker_prep", "video_prep") if p in fast.selection()], skipped  # worker_prep: no processor on this bare model
     assert _implementations(model) == {"flash_attention_2"}
     os.environ["STARVLA_FAST"] = "all"
     applied, skipped = fast._run("backbone", SimpleNamespace(model=model))
     # transformers 5 builds its masks differently: attn_mask checks its builder against the installed one first
     declined = [p for p in ("attn_mask",) if p in skipped]
     assert applied == [p for p in ("sdpa", "attn_mask", "hidden_only", "vision_attn", "vision_pos", "vision_attn_relaxed",
-                                   "compile_lm", "compile_vision") if p not in declined], applied
+                                   "compile_lm", "compile_vision") if p in fast.selection() and p not in declined], applied
     assert skipped == declined + ["worker_prep", "video_prep", "compile_world_model", "text_longest"] and \
         _implementations(model) == {"sdpa"}, skipped
     with torch.no_grad():  # an inference call: the compiled layers are for training calls
@@ -1502,13 +1516,15 @@ def test_condition_once():
 def test_selection():
     from starVLA import fast
 
+    from starVLA.fast import _versions
+    eligible = {n for n in fast.FAST_PATHS if _versions.allowed(n)}
     saved = dict(os.environ)
     try:
         for var in [v for v in os.environ if v.startswith("STARVLA_")]:
             del os.environ[var]
         assert fast.selection() == frozenset()
         os.environ["STARVLA_FAST"] = "exact"
-        assert fast.selection() == fast.LEVELS["exact"] and not fast.enabled("compile_lm") and not fast.enabled("sdpa")
+        assert fast.selection() == fast.LEVELS["exact"] & eligible and not fast.enabled("compile_lm") and not fast.enabled("sdpa")
         assert next(iter(fast.FAST_PATHS)) == "sdpa"  # applied before the paths that are written for SDPA
         assert not fast.enabled("reduce_to_owner")
         os.environ["STARVLA_FAST"] = "all"
@@ -1517,25 +1533,26 @@ def test_selection():
         os.environ["STARVLA_FAST"] = "all,tf32"
         assert fast.enabled("tf32") and fast.enabled("compile_lm") and not fast.enabled("openpi_sdpa")
         os.environ["STARVLA_FAST"] = "max"
-        assert fast.selection() == fast.LEVELS["all"] | {"tf32", "openpi_sdpa"} and not fast.enabled("reduce_to_owner")
+        assert fast.selection() == (fast.LEVELS["all"] | {"tf32", "openpi_sdpa"}) & eligible and not fast.enabled("reduce_to_owner")
         os.environ["STARVLA_FAST"] = "all,-worker_prep"
         assert fast.enabled("compile_vision") and not fast.enabled("worker_prep")
-        assert fast.enabled("vision_attn_relaxed") and "vision_attn_relaxed" not in fast.LEVELS["exact"]
+        assert fast.enabled("vision_attn_relaxed") == ("vision_attn_relaxed" in eligible)
+        assert "vision_attn_relaxed" not in fast.LEVELS["exact"]
         os.environ["STARVLA_FAST"] = "off"
         os.environ["STARVLA_BATCHED_VISION_ATTN"] = "1"  # variable of the first release
-        assert fast.selection() == frozenset({"vision_attn"})
+        assert fast.selection() == frozenset({"vision_attn"}) & eligible
         # the nine variables of the first release select the paths they named (nothing relaxed)
         first_release = ("PREP_IN_WORKERS", "SKIP_LM_HEAD", "FAST_ATTN_MASK", "BATCHED_VISION_ATTN", "VISION_POS_CACHE",
                          "DS_FUSED_GRAD_NORM", "COMPILE_LM", "DS_PLAIN_ALLREDUCE", "COMPILE_VISION")
         for name in first_release:
             os.environ["STARVLA_" + name] = "1"
-        assert fast.selection() == frozenset(n for n, p in fast.FAST_PATHS.items() if p.legacy) - {"reduce_to_owner"}
+        assert fast.selection() == (frozenset(n for n, p in fast.FAST_PATHS.items() if p.legacy) - {"reduce_to_owner"}) & eligible
         for name in ("COMPILE_LM", "COMPILE_VISION"):
             del os.environ["STARVLA_" + name]
-        assert fast.selection() == frozenset(n for n in fast.LEVELS["exact"] if fast.FAST_PATHS[n].legacy)
+        assert fast.selection() == frozenset(n for n in fast.LEVELS["exact"] if fast.FAST_PATHS[n].legacy) & eligible
         # a former fast path: its name and its variable are accepted and select nothing
         os.environ["STARVLA_FAST"] = "exact,grad_norm"
-        assert "grad_norm" not in fast.FAST_PATHS and fast.selection() == fast.LEVELS["exact"]
+        assert "grad_norm" not in fast.FAST_PATHS and fast.selection() == fast.LEVELS["exact"] & eligible
         os.environ["STARVLA_FAST"] = "nonsense"
         try:
             fast.selection()

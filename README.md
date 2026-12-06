@@ -22,6 +22,8 @@ parameter trainable). No config, script or framework is changed. [Measurement de
 
 ## Quick Start
 
+Fast paths check required APIs, not exact library versions; see [tested environments and capability checks](docs/faster/details.md#library-compatibility).
+
 Set up as in the [upstream instructions](README.upstream.md), then:
 
 ```bash

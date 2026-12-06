@@ -46,7 +46,10 @@ def _raise_cache_limits(entries):
 #     note) and intermittently failed on a DiT block (a sympy assertion: sympy decides is_constant at random sample
 #     points).
 RANDOM_OPTIONS = {"fallback_random": True}
-HEAD_OPTIONS = {**RANDOM_OPTIONS, "triton.coalesce_tiling_analysis": False}
+HEAD_OPTIONS = dict(RANDOM_OPTIONS)
+# Older compilers do not have this optional tiling pass (or its switch).
+if "triton.coalesce_tiling_analysis" in torch._inductor.list_options():
+    HEAD_OPTIONS["triton.coalesce_tiling_analysis"] = False
 
 
 _compiled = {}  # (function, dynamic, options) -> torch.compile of it: one per method, shared by its instances
@@ -234,10 +237,11 @@ def _traceable_output_capture():
     except ImportError:
         from starVLA.fast import _versions
 
-        # Only the verified 4.x release returns outputs directly from its layers.
-        if _versions.installed("transformers") == "4.57.0":
+        try:
+            _versions.collector_contract()
             return True
-        output_capturing = None
+        except Exception:
+            output_capturing = None
     current = getattr(output_capturing, "_active_collector", None)
     if isinstance(current, _ThreadCollector):
         return True
@@ -349,11 +353,15 @@ def _no_training_cache(model):
     layers compute the same values without it (Gemma 4 shares keys and values between layers through its own
     shared_kv_states, not the cache). Language models under transformers 5 and any with linear-attention layers;
     the pinned 4.57 families keep their measured behaviour."""
-    import transformers
+    try:
+        from transformers.utils import output_capturing
+        collector_api = hasattr(output_capturing, "_active_collector")
+    except ImportError:
+        collector_api = False
 
     layer_types = getattr(getattr(model, "config", None), "layer_types", None) or ()
     hybrid = "linear_attention" in layer_types
-    if not (hybrid or int(transformers.__version__.split(".")[0]) >= 5) or not callable(getattr(model, "forward", None)) \
+    if not (hybrid or collector_api) or not callable(getattr(model, "forward", None)) \
             or "use_cache" not in inspect.signature(model.forward).parameters or \
             _dispatch.state(model, "forward", "no_training_cache") is not None:
         return
@@ -432,6 +440,7 @@ def _causal_mask_for_none(layers, owner, path, vlm=None):
         def ignore_causal_mask_sdpa(*args, **kwargs):
             return False if _explicit.depth else original(*args, **kwargs)
 
+        ignore_causal_mask_sdpa._starvla_original = original
         ignore_causal_mask_sdpa._starvla_explicit_mask = True
         masking_utils._ignore_causal_mask_sdpa = ignore_causal_mask_sdpa
     _dispatch.install(owner, "forward", "explicit_mask", _explicit_mask)

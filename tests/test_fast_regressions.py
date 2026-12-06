@@ -226,7 +226,9 @@ def _vision_attn_under_gradient_checkpointing():
     import torch.utils.checkpoint
     from test_fast_paths import _vision_attention_calls
 
-    from starVLA.fast import vision_attn
+    from starVLA.fast import vision_attn, _versions
+
+    admitted = _versions.allowed("vision_attn")
 
     def step(model, inputs):
         model.zero_grad()
@@ -244,7 +246,7 @@ def _vision_attn_under_gradient_checkpointing():
         expected = step(reference, inputs)
         if order == "before":
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-        assert vision_attn.apply(SimpleNamespace(model=model))
+        assert vision_attn.apply(SimpleNamespace(model=model)) == admitted
         if order == "after":
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         assert same(step(model, inputs), expected), order
@@ -252,7 +254,7 @@ def _vision_attn_under_gradient_checkpointing():
     model = _tiny("qwen3").train()  # a torch checkpoint around each vision block, outside transformers' flag
     inputs = _inputs(model, [(4, 4)] * 4)
     expected = step(copy.deepcopy(model), inputs)
-    assert vision_attn.apply(SimpleNamespace(model=model))
+    assert vision_attn.apply(SimpleNamespace(model=model)) == admitted
     batched = _vision_attention_calls(model, inputs)
     for block in model.model.visual.blocks:
         block.forward = functools.partial(torch.utils.checkpoint.checkpoint, type(block).forward.__get__(block),
@@ -260,7 +262,8 @@ def _vision_attn_under_gradient_checkpointing():
     assert same(step(model, inputs), expected), "manual checkpoint"
     for block in model.model.visual.blocks:
         del block.forward
-    assert batched < _vision_attention_calls(_tiny("qwen3"), inputs)  # without checkpointing it batches
+    upstream_calls = _vision_attention_calls(_tiny("qwen3"), inputs)
+    assert (batched < upstream_calls) if admitted else (batched == upstream_calls)
 
 
 # ------------------------------------------------------------------------------------------------------------------- #2
@@ -607,6 +610,8 @@ def _vision_paths_per_model():
     from test_fast_paths import _vision_attention_calls
 
     from starVLA import fast
+    from starVLA.fast import _versions
+    admitted = _versions.allowed("vision_attn")
     from starVLA.model.modules.vlm import monkey_patch
 
     a, b = _tiny("qwen3"), _tiny("qwen3")
@@ -616,18 +621,19 @@ def _vision_paths_per_model():
     saved = os.environ.get("STARVLA_FAST")
     try:
         os.environ["STARVLA_FAST"] = "vision_attn_relaxed,vision_pos"
-        assert set(fast._run("backbone", SimpleNamespace(model=a))[0]) == {"vision_attn_relaxed", "vision_pos"}
+        assert set(fast._run("backbone", SimpleNamespace(model=a))[0]) == ({"vision_attn_relaxed", "vision_pos"} & fast.selection())
         os.environ["STARVLA_FAST"] = "off"
         fast._run("backbone", SimpleNamespace(model=b))
         assert _vision_attention_calls(b, inputs) == reference, "the off model's vision attention was batched"
         assert "rot_pos_emb" not in b.model.visual.__dict__.get("_starvla_tables", {}), "the off model memoized"
-        assert _vision_attention_calls(a, _inputs(a, [(4, 4)] * 4)) < reference  # the relaxed model batches
+        calls = _vision_attention_calls(a, _inputs(a, [(4, 4)] * 4))
+        assert (calls < reference) if admitted else (calls == reference)
         c = _tiny("qwen2_5")
         os.environ["STARVLA_FAST"] = "vision_attn"
-        assert fast._run("backbone", SimpleNamespace(model=c))[0] == ["vision_attn"]
+        assert fast._run("backbone", SimpleNamespace(model=c))[0] == (["vision_attn"] if admitted else [])
         monkey_patch.decisions.clear()
         _vision_attention_calls(c, _inputs(c, [(4, 4)] * 4))
-        assert monkey_patch.decisions, "the exact path ran no probe"
+        assert bool(monkey_patch.decisions) == admitted, "probe runs exactly when the path is admitted"
     finally:
         os.environ.pop("STARVLA_FAST", None)
         if saved is not None:
@@ -731,7 +737,9 @@ def _vision_tables_follow_the_geometry():
     model = _tiny("qwen2_5").train()
     reference = copy.deepcopy(model)
     inputs = _inputs(model, [(8, 8)] * 4)
-    assert vision_pos.apply(SimpleNamespace(model=model)) and vision_attn.apply(SimpleNamespace(model=model))
+    from starVLA.fast import _versions
+    assert vision_pos.apply(SimpleNamespace(model=model))
+    assert vision_attn.apply(SimpleNamespace(model=model)) == _versions.allowed("vision_attn")
 
     def step(m):
         m.zero_grad()
@@ -990,7 +998,9 @@ def _vision_probe_keys_and_dropout():
         block.attn.attention_dropout = 0.2
     reference = copy.deepcopy(model)
     inputs = _inputs(model, [(4, 4)] * 4)
-    assert vision_attn.apply(SimpleNamespace(model=model))
+    from starVLA.fast import _versions
+    admitted = _versions.allowed("vision_attn")
+    assert vision_attn.apply(SimpleNamespace(model=model)) == admitted
     outputs = []
     for m in (reference, model):
         torch.manual_seed(5)
@@ -1012,7 +1022,8 @@ def _vision_probe_keys_and_dropout():
         finally:
             torch.use_deterministic_algorithms(False)
     assert len(monkey_patch.decisions) == 2, monkey_patch.decisions
-    assert calls < _vision_attention_calls(reference.eval(), inputs)  # without dropout it batches
+    upstream_calls = _vision_attention_calls(reference.eval(), inputs)
+    assert (calls < upstream_calls) if admitted else (calls == upstream_calls)
 
 
 @check(24)
@@ -1537,8 +1548,15 @@ def _compiled_layers_are_one_graph():
             ours = model(**inputs, output_hidden_states=True, use_cache=False).hidden_states
             theirs = reference(**inputs, output_hidden_states=True, use_cache=False).hidden_states
             assert len(ours) == len(theirs) and all(torch.allclose(a, b, atol=1e-5) for a, b in zip(ours, theirs))
+        from starVLA.fast import _versions
         for layer in (model.model.language_model.layers[0], model.model.visual.blocks[0]):
-            assert regional.compiled(layer).works is True, (family, type(layer).__name__)
+            state = regional.compiled(layer)
+            if layer is model.model.visual.blocks[0] and not _versions.allowed("vision_attn"):
+                # Without batching, this compiler may decline the per-image dynamic
+                # lengths. Its fullgraph fallback above must still match upstream.
+                assert state.works is not None, (family, type(layer).__name__)
+            else:
+                assert state.works is True, (family, type(layer).__name__)
 
 
 @check(33)
@@ -1870,69 +1888,68 @@ def _dispatch_order_is_per_instance():
 
 
 @check(43)
-def _unverified_versions_decline():
-    """Version policy: a fast path whose libraries are installed in a version it was not verified on is left out of
-    the selection with one warning (the upstream code runs, results unchanged)."""
+def _capabilities_not_versions():
+    """Unknown version metadata admits the same paths; a changed internal declines once."""
     import contextlib
     import io
-
+    from unittest.mock import patch
     from starVLA import fast
     from starVLA.fast import _versions
 
-    saved_env = {k: os.environ.get(k) for k in ("STARVLA_FAST", "STARVLA_FAST_UNVERIFIED")}
     saved_installed = dict(_versions._installed)
+    saved_warned = set(_versions._warned)
     try:
-        os.environ.pop("STARVLA_FAST_UNVERIFIED", None)
-        os.environ["STARVLA_FAST"] = "max"
-        assert set(_versions.REQUIRES) == set(fast.FAST_PATHS)
-        assert fast.selection() == fast.LEVELS["max"]  # these environments are verified
-        _versions.installed("transformers")
-        _versions._installed["transformers"] = "4.58.0"
-        _versions._installed["deepspeed"] = "0.17.1"
-        _versions._warned.clear()
-        fast._cache = (None, frozenset())
-        log = io.StringIO()
-        with contextlib.redirect_stdout(log):
-            chosen = fast.selection()
+        assert set(_versions.REQUIRES) == set(_versions.CHECKS) == set(fast.FAST_PATHS)
+        baseline = {n for n in fast.FAST_PATHS if _versions.allowed(n)}
+        for library in _versions.TESTED_ON:
+            _versions._installed[library] = "999.0.0+unknown"
+        assert {n for n in fast.FAST_PATHS if _versions.allowed(n)} == baseline
+        assert "hidden_only" in baseline
+        with patch.dict(os.environ, STARVLA_FAST="hidden_only"):
             fast._cache = (None, frozenset())
-            fast.selection()  # one warning per path, not per call
-        on_transformers = {n for n in fast.LEVELS["max"] if "transformers" in _versions.REQUIRES[n]}
-        on_deepspeed = {n for n in fast.LEVELS["max"] if "deepspeed" in _versions.REQUIRES[n]}
-        assert on_transformers and not chosen & (on_transformers | on_deepspeed), chosen
-        assert chosen == fast.LEVELS["max"] - on_transformers - on_deepspeed
-        warnings = [line for line in log.getvalue().splitlines() if "not verified on" in line]
-        assert len(warnings) == len(on_transformers | on_deepspeed), warnings
-        # a backbone gets nothing that depends on transformers: same outputs as upstream
-        torch.manual_seed(0)
-        model = _tiny("qwen3").train()
-        reference = copy.deepcopy(model)
-        inputs = _inputs(model, [(4, 4)] * 4)
-        applied, _ = fast._run("backbone", SimpleNamespace(model=model))
-        assert not set(applied) & on_transformers, applied
+            model = _tiny("qwen3").train()
+            applied, _ = fast._run("backbone", SimpleNamespace(model=model))
+            assert applied == ["hidden_only"]  # the unknown release actually installs the fast path
+        _versions._warned.clear()
+        log = io.StringIO()
+        with patch.object(torch.nn.Linear, "forward", lambda changed: None):
+            with contextlib.redirect_stdout(log):
+                assert not _versions.allowed("hidden_only")
+                assert not _versions.allowed("hidden_only")
+            assert log.getvalue().count("path declined") == 1
+            with patch.dict(os.environ, STARVLA_FAST="hidden_only"):
+                fast._cache = (None, frozenset())
+                assert not fast.selection()
+                model = _tiny("qwen3").train()
+                reference = copy.deepcopy(model)
+                inputs = _inputs(model, [(4, 4)] * 4)
+                assert fast._run("backbone", SimpleNamespace(model=model)) == ([], [])
+                # Restore the internal before upstream executes it.
         torch.manual_seed(1)
         a = model(**inputs, output_hidden_states=True, use_cache=False)
         torch.manual_seed(1)
         b = reference(**inputs, output_hidden_states=True, use_cache=False)
-        assert torch.equal(a.logits, b.logits) and all(torch.equal(x, y) for x, y in zip(a.hidden_states, b.hidden_states))
-        # Missing dependencies also decline, and no environment override bypasses the gate.
+        assert torch.equal(a.logits, b.logits)
+        assert all(torch.equal(x, y) for x, y in zip(a.hidden_states, b.hidden_states))
+        with patch.object(torch.nn.Linear, "forward", lambda self, input, new_required: None):
+            assert not _versions.allowed("hidden_only")
+        with patch.object(torch._C._autograd, "_top_saved_tensors_default_hooks", None, create=True):
+            assert not _versions.allowed("vision_attn")
+            assert not _versions.allowed("vision_attn_relaxed")
+            assert _versions.allowed("vision_pos")
         _versions._installed["diffusers"] = None
-        os.environ["STARVLA_FAST_UNVERIFIED"] = "1"
-        fast._cache = (None, frozenset())
-        assert "condition_once" not in fast.selection()
-        assert not fast.selection() & on_transformers
+        assert not _versions.allowed("condition_once")
     finally:
         _versions._installed.clear()
         _versions._installed.update(saved_installed)
+        _versions._warned.clear()
+        _versions._warned.update(saved_warned)
         fast._cache = (None, frozenset())
-        for k, v in saved_env.items():
-            os.environ.pop(k, None)
-            if v is not None:
-                os.environ[k] = v
 
 
 @check(44)
 def _unknown_output_collector_declines():
-    """Version policy: the compile paths rely on transformers 5's output collector (a CompileableContextVar, replaced
+    """Capability policy: the compile paths rely on transformers 5's output collector (a CompileableContextVar, replaced
     by a per-thread equivalent). A transformers whose collector is anything else (simulated here) makes them decline
     with one warning; the layers run as upstream."""
     import contextlib
