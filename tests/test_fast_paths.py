@@ -605,12 +605,15 @@ def _check_worker_prep(model_dir):
     import pickle
 
     twin = copy.deepcopy(interface)
-    assert twin.build_qwenvl_inputs.owner is twin and interface.build_qwenvl_inputs.owner is interface
+    from starVLA.fast import _dispatch
+
+    state = lambda owner: _dispatch.state(owner, "build_qwenvl_inputs", "worker_prep")
+    assert state(twin) is not None and state(twin) is not state(interface)
     batch, images, instructions = case()
     taken = twin.build_qwenvl_inputs(images=images, instructions=instructions)
     assert stats["used"] == 14 and identical(taken, images, instructions)
     shell.seen = None
-    assert pickle.loads(pickle.dumps(interface)).build_qwenvl_inputs.key == interface.build_qwenvl_inputs.key
+    assert state(pickle.loads(pickle.dumps(interface))).key == state(interface).key
     # a second interface in the process (a teacher, another checkpoint): each takes only what was built for it
     second = new_interface()
     assert fast._run("backbone", second)[0] == ["worker_prep"]

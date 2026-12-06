@@ -15,6 +15,7 @@ pickled copies and DataParallel replicas of a layer run on themselves. Each meth
 import gc
 import inspect
 import threading
+import weakref
 
 import torch
 import torch._dynamo
@@ -105,7 +106,7 @@ class _Compiled:
     def __call__(self, call, owner, args, kwargs):
         if not torch.is_grad_enabled() or self.works is False:
             return call(*args, **kwargs)
-        if self.gate is not None and not self.gate.open:
+        if self.gate is not None and not self.gate.allows(owner):
             self.gate.waiting()
             return call(*args, **kwargs)
         if self.works is None and self.kind in self.failed:
@@ -163,7 +164,24 @@ class Gate:
     engine hook has seen a DeepSpeed engine, they run eager). Holds no module."""
 
     def __init__(self, path, reason):
-        self.open, self.path, self.reason, self.reported = False, path, reason, False
+        self.path, self.reason, self.reported = path, reason, False
+        self.owners = weakref.WeakSet()  # the modules the engine hook saw in a fitting engine
+
+    def admit(self, owners):
+        self.owners.update(owners)
+
+    def allows(self, owner):
+        return owner in self.owners
+
+    @property
+    def open(self):
+        return len(self.owners) > 0
+
+    def __reduce__(self):
+        # a deep copy or a pickled model is not attached to the engine that opened this gate: its own starts closed
+        # (one per copy, shared by its layers); its trainer's engine hook opens it. A shallow copy shares the gate but
+        # is another object, which the gate has not admitted
+        return (Gate, (self.path, self.reason))
 
     def waiting(self):
         if not self.reported:
@@ -182,10 +200,14 @@ class _ThreadCollector(threading.local):
     covered too, as a whole-model trace sees the same thread-local value."""
 
     def __init__(self, replaced=None):
-        self.value = None
+        self.value = _UNSET
         self.replaced = replaced
 
     def get(self):
+        if self.value is _UNSET:  # nothing set in this thread since the replacement: a forward that started before
+            # it (another thread) is still recording in the replaced variable (then a compiled layer of that forward
+            # cannot trace this read and runs eager, once)
+            return None if self.replaced is None else self.replaced.get()
         return self.value
 
     def set(self, value):
@@ -194,9 +216,12 @@ class _ThreadCollector(threading.local):
 
     def reset(self, token):
         if token is not None and not isinstance(token, tuple) and self.replaced is not None:
-            self.replaced.reset(token)  # a forward that started before the replacement (another thread) ends there
+            self.replaced.reset(token)  # a forward that started before the replacement ends there
             return
         self.value = None if token is None else token[0]
+
+
+_UNSET = object()
 
 
 def _traceable_output_capture():
@@ -206,8 +231,6 @@ def _traceable_output_capture():
         return
     current = getattr(output_capturing, "_active_collector", None)
     if current is None or isinstance(current, _ThreadCollector) or not callable(getattr(current, "get", None)):
-        return
-    if current.get() is not None:  # never swapped in the middle of a forward that is recording
         return
     output_capturing._active_collector = _ThreadCollector(current)
 

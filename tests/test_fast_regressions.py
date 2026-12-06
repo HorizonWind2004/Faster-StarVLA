@@ -40,6 +40,25 @@ def _inputs(model, grids):
     return inputs(model, grids)
 
 
+def _deepspeed_engine(module, zero=True):
+    """What the trainer's engine hook gets under DeepSpeed (classes named and placed as DeepSpeed's own): an engine
+    whose optimizer is a ZeRO optimizer, or (zero=False) the client's torch AdamW, as DeepSpeed without ZeRO steps it."""
+
+    class DeepSpeedEngine(torch.nn.Module):
+        def __init__(self, module):
+            super().__init__()
+            self.module = module
+
+    class DeepSpeedZeroOptimizer:
+        pass
+
+    DeepSpeedEngine.__module__ = "deepspeed.runtime.engine"
+    DeepSpeedZeroOptimizer.__module__ = "deepspeed.runtime.zero.stage_1_and_2"
+    engine = DeepSpeedEngine(module)
+    engine.optimizer = DeepSpeedZeroOptimizer() if zero else torch.optim.AdamW(module.parameters())
+    return engine
+
+
 class _JointFramework(torch.nn.Module):  # PI0's structure: a joint-layer method on the class
     def __init__(self):
         super().__init__()
@@ -327,13 +346,20 @@ def _condition_once_needs_a_stated_repeat():
 
     # a stated repeat is projected once, with the gradients of the default to rounding
     projected = []
-    hook = patched.transformer_blocks[0].attn1.to_k.register_forward_hook(lambda m, a, o: projected.append(o.shape))
+    to_k = patched.transformer_blocks[0].attn1.to_k
+
+    class Rows(torch.overrides.TorchFunctionMode):  # observes the projection without a hook (which would decline)
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if func is torch.nn.functional.linear and len(args) > 1 and args[1] is to_k.weight:
+                projected.append(args[0].shape)
+            return func(*args, **(kwargs or {}))
+
     base = torch.randn(2, 5, 12, dtype=torch.double)
     results = []
     for model in (reference, patched):
         leaf = base.clone().requires_grad_()
-        results.append(run(model, repeat_condition(leaf, 2), leaf))
-    hook.remove()
+        with Rows():
+            results.append(run(model, repeat_condition(leaf, 2), leaf))
     assert all(torch.allclose(a, b, atol=1e-12, rtol=1e-10) for a, b in zip(results[0][:2], results[1][:2]))
     assert projected and projected[0][0] == 2  # the key projection ran on the first copy only
 
@@ -496,7 +522,7 @@ def _condition_once_in_two_threads():
         entered.set()
         assert done.wait(15), "scheduling timed out"
 
-    hook = a.transformer_blocks[0].attn1.to_k.register_forward_pre_hook(pause)
+    hook = a.transformer_blocks[0].attn1.register_forward_pre_hook(pause)  # not on a projection (would decline)
     try:
         with ThreadPoolExecutor(2) as pool:
             first = pool.submit(lambda: a(x, repeat_condition(base, 2), timestep=t, return_pre_output=True))
@@ -1326,13 +1352,7 @@ def _openpi_compile_needs_the_engine():
         assert regional.compiled(model, "forward_shared_gemma_layer").works is None  # never ran compiled
         assert regional.compiled(model, "forward_shared_gemma_layer") is not None  # installed, waiting
 
-        class DeepSpeedEngine(torch.nn.Module):  # what the trainer's hook gets under DeepSpeed
-            def __init__(self, module):
-                super().__init__()
-                self.module = module
-
-        DeepSpeedEngine.__module__ = "deepspeed.runtime.engine"
-        fast.accelerate_engine(DeepSpeedEngine(model))
+        fast.accelerate_engine(_deepspeed_engine(model))
         assert model._starvla_openpi_gate.open
     finally:
         os.environ.pop("STARVLA_DISABLE_DEEPSPEED", None)
@@ -1434,10 +1454,12 @@ def _paths_install_once():
     for _ in range(2):
         interface = SimpleNamespace(model=model)
         assert hidden_only.apply(interface) and regional.apply_lm(interface)
-    states = [k for k in vars(model) if k.startswith("_starvla_forward")]
+    states = [k for k in vars(model) if k.startswith("_starvla_forward") and not k.endswith(("_class", "__order"))]
     assert len(states) == len(set(states)) and len(states) <= 1, states
     layer = model.model.language_model.layers[0]
-    assert [k for k in vars(layer) if k.startswith("_starvla_")] == ["_starvla_forward_compiled"]
+    assert sorted(k for k in vars(layer) if k.startswith("_starvla_")) == [
+        "_starvla_forward__order", "_starvla_forward_compiled", "_starvla_forward_compiled_class"]
+    assert vars(layer)["_starvla_forward__order"] == ("_starvla_forward_compiled",)
     with torch.no_grad():
         assert torch.equal(model(**inputs, output_hidden_states=True, use_cache=False).logits, expected)
     from starVLA.fast import _dispatch
@@ -1517,6 +1539,334 @@ def _compiled_layers_are_one_graph():
             assert len(ours) == len(theirs) and all(torch.allclose(a, b, atol=1e-5) for a, b in zip(ours, theirs))
         for layer in (model.model.language_model.layers[0], model.model.visual.blocks[0]):
             assert regional.compiled(layer).works is True, (family, type(layer).__name__)
+
+
+@check(33)
+def _collector_of_a_running_forward():
+    """Round 4 F1: on transformers 5, compiling a layer while another thread's forward is recording its hidden states
+    (the output collector is replaced then) must not lose them. Before, that forward returned no hidden states."""
+    import concurrent.futures
+    import threading
+
+    from starVLA.fast import compile as regional
+
+    try:
+        from transformers.utils import output_capturing  # noqa: F401
+    except ImportError:
+        print("transformers 4.x: no output collector, nothing to check")
+        return
+    model = _tiny("qwen3").eval()
+    entered, release = threading.Event(), threading.Event()
+
+    def block(module, args):
+        entered.set()
+        assert release.wait(60)
+
+    hook = model.model.language_model.layers[0].register_forward_pre_hook(block)
+
+    def run():
+        with torch.no_grad():
+            return model(input_ids=torch.tensor([[5, 6, 7]]), output_hidden_states=True, use_cache=False)
+
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        future = pool.submit(run)
+        assert entered.wait(60)
+        regional._compile_forwards([torch.nn.Linear(2, 2)], dynamic=True)  # another model's layer, in this thread
+        release.set()
+        out = future.result()
+    hook.remove()
+    assert len(out.hidden_states) == len(model.model.language_model.layers) + 1, len(out.hidden_states)
+    again = model(input_ids=torch.tensor([[5, 6, 7]]), output_hidden_states=True, use_cache=False)
+    assert all(torch.equal(a, b) for a, b in zip(again.hidden_states, out.hidden_states))
+
+
+_LOADED_DIT = r"""
+import sys, torch
+sys.path[:0] = [sys.argv[2], sys.argv[2] + "/tests"]
+from starVLA.fast import condition_once, compile as regional
+from test_fast_regressions import _dit
+model = torch.load(sys.argv[1], weights_only=False)
+reference = _dit(); reference.load_state_dict(model.state_dict())
+torch.manual_seed(42)
+x = torch.randn(4, 3, 16, dtype=torch.double)
+for change in (False, True):
+    c = condition_once.repeat_condition(torch.randn(2, 5, 12, dtype=torch.double, requires_grad=True), 2)
+    if change:
+        c[2:].add_(3)  # changed in place after marking: no longer two copies
+    t = torch.arange(4)
+    a = reference(x, c.detach().clone().requires_grad_(), timestep=t, return_pre_output=True)
+    b = model(x, c, timestep=t, return_pre_output=True)
+    assert torch.allclose(a, b, atol=1e-8, rtol=1e-8), (change, (a - b).abs().max().item())
+assert regional.compiled(model.transformer_blocks[0]).works is True
+print("ok")
+"""
+
+
+@check(34)
+def _loaded_model_restores_every_path():
+    """Round 4 F2: a model saved with condition_once and compile_head and loaded in a fresh process must check its
+    conditioning marks there too (a marked tensor changed in place is projected as upstream). Before, only the compiled
+    blocks restored their dispatcher, the compiled processors trusted a stale mark and the output differed by 2.3."""
+    import tempfile
+
+    from starVLA.fast import compile as regional
+    from starVLA.fast import condition_once
+
+    torch.manual_seed(0)
+    dit = _dit()
+    assert condition_once.apply(_MarkingFramework(dit)) and regional.apply_head(_MarkingFramework(dit))
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "dit.pt")
+        torch.save(dit, path)
+        result = subprocess.run([sys.executable, "-c", _LOADED_DIT, path, root], capture_output=True, text=True)
+    assert result.returncode == 0 and result.stdout.strip().endswith("ok"), result.stdout[-3000:] + result.stderr[-3000:]
+
+
+@check(35)
+def _hidden_only_needs_a_plain_head():
+    """Round 4 F3: hidden_only must not apply to a head with dropout (an lm_head LoRA with lora_dropout): on one
+    position it draws other random numbers, so the action loss and gradients change. Nor when the head gets hooks or is
+    replaced after the path was applied (checked at every call)."""
+    import copy
+
+    from starVLA.fast import hidden_only
+
+    model = _tiny("qwen3").train()
+    model.lm_head = torch.nn.Sequential(torch.nn.Dropout(0.5), model.lm_head)
+    assert not hidden_only.apply(SimpleNamespace(model=model))
+    plain = _tiny("qwen3").train()
+    interface = SimpleNamespace(model=plain)
+    assert hidden_only.apply(interface) and hidden_only.no_logits(interface) == {"logits_to_keep": 1}
+    hook = plain.lm_head.register_forward_hook(lambda *args: None)
+    assert hidden_only.no_logits(interface) == {}
+    hook.remove()
+    plain.lm_head = torch.nn.Sequential(torch.nn.Dropout(0.5), plain.lm_head)
+    assert hidden_only.no_logits(interface) == {}
+    reference = copy.deepcopy(plain)
+    results = []
+    for m, extra in ((reference, {}), (plain, hidden_only.no_logits(interface))):
+        torch.manual_seed(123)
+        out = m(input_ids=torch.tensor([[5, 6, 7, 8]]), output_hidden_states=True, use_cache=False, **extra)
+        loss = (out.hidden_states[-1] - torch.randn_like(out.hidden_states[-1])).square().mean()
+        loss.backward()
+        results.append((loss.item(), m.model.language_model.embed_tokens.weight.grad))
+    assert results[0][0] == results[1][0] and torch.equal(results[0][1], results[1][1])
+
+
+@check(36)
+def _condition_once_only_over_diffusers_processor():
+    """Round 4 F4: condition_once must not apply to a cross-attention whose processor is a subclass of diffusers'
+    AttnProcessor2_0 (it may compute something else, which the projected path would skip). Before, a subclass that
+    scaled its output was bypassed (output differed by 0.66)."""
+    import copy
+
+    from diffusers.models.attention_processor import AttnProcessor2_0
+
+    from starVLA.fast import condition_once
+
+    class Scaled(AttnProcessor2_0):
+        def __call__(self, *args, **kwargs):
+            return super().__call__(*args, **kwargs) * 2
+
+    torch.manual_seed(1)
+    dit = _dit()
+    dit.transformer_blocks[0].attn1.set_processor(Scaled())
+    reference = copy.deepcopy(dit)
+    assert not condition_once.apply(_MarkingFramework(dit))
+    x, t = torch.randn(4, 3, 16, dtype=torch.double), torch.arange(4)
+    c = condition_once.repeat_condition(torch.randn(2, 5, 12, dtype=torch.double), 2)
+    assert torch.equal(reference(x, c, timestep=t, return_pre_output=True), dit(x, c, timestep=t, return_pre_output=True))
+
+
+@check(37)
+def _marked_tensor_loads_with_weights_only():
+    """Round 4 F5: a tensor made by repeat_condition must save and load with torch.load's default (weights_only);
+    the loaded copy carries no trusted mark. Before, the mark's graph-node holder pickled as a custom global that the
+    default loader refuses (UnpicklingError), whatever STARVLA_FAST selected."""
+    import io
+
+    from starVLA.fast import condition_once
+
+    for states in (torch.ones(2, 3), torch.ones(2, 3, requires_grad=True)):
+        marked = condition_once.repeat_condition(states, 2)
+        assert condition_once._marked(marked)
+        buffer = io.BytesIO()
+        torch.save(marked.detach() if marked.requires_grad else marked, buffer)
+        buffer.seek(0)
+        loaded = torch.load(buffer)
+        assert torch.equal(loaded, marked) and not condition_once._marked(loaded)
+    marked = condition_once.repeat_condition(torch.ones(2, 3), 2)
+    buffer = io.BytesIO()
+    torch.save({"conditioning": marked}, buffer)
+    buffer.seek(0)
+    assert not condition_once._marked(torch.load(buffer)["conditioning"])
+
+
+@check(38)
+def _copied_model_waits_for_its_own_engine():
+    """Round 4 F6: a deep copy (or pickle) of a model whose openpi_compile gate a DeepSpeed engine opened must run eager
+    until its own trainer's engine hook sees a DeepSpeed engine: trained with a plain torch optimizer, an unused
+    weight keeps grad None and is not decayed. Before, the copy shared the open gate."""
+    import copy
+    import pickle
+
+    from starVLA.fast import compile as regional
+    from starVLA.fast import openpi
+
+    model = _JointFramework()
+    assert openpi.compile_layers(model)
+    openpi.require_deepspeed(_deepspeed_engine(model))
+    assert model._starvla_openpi_gate.open
+    for twin in (copy.deepcopy(model), pickle.loads(pickle.dumps(model))):
+        gate = twin._starvla_openpi_gate
+        assert not gate.open and model._starvla_openpi_gate.open
+        states = [regional.compiled(twin, "forward_shared_gemma_layer")]
+        states += [regional.compiled(layer) for layer in twin.vlm.vision_tower.vision_model.encoder.layers]
+        assert all(state.gate is gate for state in states)
+        openpi.require_deepspeed(_deepspeed_engine(twin))
+        assert gate.open
+
+
+@check(39)
+def _condition_once_with_projection_hooks():
+    """Round 5 F1: a forward pre-hook on a key / value projection (a per-row adapter) may treat the copies differently:
+    such conditioning is projected as upstream. Before, the hook ran on the first copy only and its output was
+    repeated (output 1.69 apart). DeepSpeed's own parameter hooks do not count."""
+    import copy
+
+    from starVLA.fast import condition_once
+
+    def per_row(module, args):
+        x = args[0]
+        return (x + torch.arange(x.shape[0], dtype=x.dtype)[:, None, None],)
+
+    torch.manual_seed(42)
+    dit = _dit()
+    for block in dit.transformer_blocks:
+        block.attn1.to_k.register_forward_pre_hook(per_row)
+        block.attn1.to_v.register_forward_pre_hook(per_row)
+    reference = copy.deepcopy(dit)
+    assert condition_once.apply(_MarkingFramework(dit))
+    x, t = torch.randn(4, 3, 16, dtype=torch.double), torch.arange(4)
+    c = condition_once.repeat_condition(torch.randn(2, 5, 12, dtype=torch.double, requires_grad=True), 2)
+    assert torch.allclose(reference(x, c, timestep=t, return_pre_output=True),
+                          dit(x, c, timestep=t, return_pre_output=True), atol=1e-12, rtol=1e-12)
+    from starVLA.fast import hidden_only
+
+    def deepspeed_hook(module, args):
+        return None
+
+    deepspeed_hook.__module__ = "deepspeed.runtime.zero.parameter_offload"
+    plain = torch.nn.Linear(2, 2)
+    plain.register_forward_pre_hook(deepspeed_hook)
+    assert hidden_only.plain_linear(plain)
+
+
+@check(40)
+def _hidden_only_sees_an_instance_forward():
+    """Round 5 F2: a Linear head whose instance has its own forward (dropout before the projection) is not plain:
+    hidden_only must pass nothing. Before, only the class's forward was checked and the loss and gradients changed."""
+    import types
+
+    from starVLA.fast import hidden_only
+
+    model = _tiny("qwen3")
+    interface = SimpleNamespace(model=model)
+    assert hidden_only.apply(interface)
+
+    def stochastic(self, x):
+        return torch.nn.functional.linear(torch.nn.functional.dropout(x, p=0.5, training=True), self.weight, self.bias)
+
+    model.lm_head.forward = types.MethodType(stochastic, model.lm_head)
+    assert hidden_only.no_logits(interface) == {}
+    fresh = _tiny("qwen3")
+    fresh.lm_head.forward = types.MethodType(stochastic, fresh.lm_head)
+    assert not hidden_only.apply(SimpleNamespace(model=fresh))
+
+
+@check(41)
+def _openpi_gate_admits_the_engine_model_only():
+    """Round 5 F3 + F4: openpi_compile's layers run compiled only for the model a DeepSpeed engine with a ZeRO
+    optimizer steps. A shallow copy of it (another object) trained with torch's AdamW stays eager (its unused weight
+    keeps grad None, no decay); a DeepSpeed engine that steps the client's AdamW (no ZeRO) removes the compiled layers.
+    Before, the shallow copy shared the open gate, and any DeepSpeed engine opened it (unused weights decayed)."""
+    import copy
+
+    from starVLA.fast import compile as regional
+    from starVLA.fast import openpi
+
+    class Joint(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.vlm = torch.nn.Module()
+            self.vlm.language_model = torch.nn.Module()
+            self.vlm.language_model.layers = torch.nn.ModuleList([torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)])
+
+        def forward_shared_gemma_layer(self, x):
+            a, b = self.vlm.language_model.layers
+            return a(x), b(x)
+
+    def step(model):
+        unused = model.vlm.language_model.layers[1].weight
+        before = unused.detach().clone()
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.1)
+        used, _ = model.forward_shared_gemma_layer(torch.ones(2, 4, requires_grad=True))
+        used.sum().backward()
+        optimizer.step()
+        return unused.grad is None and torch.equal(unused, before) and unused not in optimizer.state
+
+    torch.manual_seed(0)
+    model = Joint()
+    assert openpi.compile_layers(model)
+    openpi.require_deepspeed(_deepspeed_engine(model))
+    twin = copy.copy(model)
+    assert twin._starvla_openpi_gate is model._starvla_openpi_gate and model._starvla_openpi_gate.open
+    assert step(twin), "a shallow copy ran compiled under torch's AdamW"
+    assert regional.compiled(twin, "forward_shared_gemma_layer").works is None
+    other = Joint()
+    assert openpi.compile_layers(other)
+    openpi.require_deepspeed(_deepspeed_engine(other, zero=False))
+    assert regional.compiled(other, "forward_shared_gemma_layer") is None and step(other)
+
+
+@check(42)
+def _dispatch_order_is_per_instance():
+    """Round 5 F5: the states of one instance wrap each other in the order they were installed on that instance,
+    whatever another instance of the class installed first. Before, the order was the class's first installation in
+    the process: a model selecting openpi_one_pass,unused_views after another that selected unused_views alone
+    embedded the unused view (6 images instead of 4)."""
+    from starVLA import fast
+    from starVLA.fast import _dispatch
+
+    class M:
+        def f(self, x):
+            return x
+
+    m, n = M(), M()
+    add = lambda call, owner, args, kwargs: call(*args, **kwargs) + 1
+    mul = lambda call, owner, args, kwargs: call(*args, **kwargs) * 2
+    _dispatch.install(m, "f", "a", add), _dispatch.install(m, "f", "b", mul)
+    _dispatch.install(n, "f", "b", mul), _dispatch.install(n, "f", "a", add)
+    assert (m.f(0), n.f(0)) == (2, 1)
+    Framework = _prefix_framework()
+    saved = os.environ.get("STARVLA_FAST")
+    try:
+        os.environ["STARVLA_FAST"] = "unused_views"
+        fast.accelerate_framework(Framework())
+        os.environ["STARVLA_FAST"] = "openpi_one_pass,unused_views"
+        model = Framework()
+        fast.accelerate_framework(model)
+    finally:
+        os.environ.pop("STARVLA_FAST", None)
+        if saved is not None:
+            os.environ["STARVLA_FAST"] = saved
+    seen = []
+    model.vlm.proj.register_forward_pre_hook(lambda module, args: seen.append(args[0].shape[0]))
+    images = [torch.ones(2, 3, 4), torch.ones(2, 3, 4), torch.zeros(2, 3, 4)]
+    masks = [torch.ones(2, dtype=torch.bool), torch.ones(2, dtype=torch.bool), torch.zeros(2, dtype=torch.bool)]
+    model.embed_prefix(images, masks, torch.ones(2, 2, dtype=torch.long), torch.ones(2, 2, dtype=torch.bool))
+    assert seen == [4], seen
 
 
 # ---------------------------------------------------------------------------------------------------------------------

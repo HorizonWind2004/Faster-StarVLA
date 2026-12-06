@@ -9,8 +9,8 @@ method, unchanged. A state object never holds a module; what it needs of the ins
 
 A state is a callable `state(call, instance, args, kwargs)`, where `call(*args, **kwargs)` runs the rest of the chain
 (the next state, or the original method). Several states (several fast paths) can be set on one instance for the same
-method, each under its own tag; a state installed later wraps the ones installed before it (as a wrapper set later
-would).
+method, each under its own tag; a state installed later on that instance wraps the ones installed before it (as a
+wrapper set later would). The order is the instance's own, whatever other instances of the class have.
 
 The class whose definition the instance uses is the one patched (a subclass that overrides the method gets its own
 dispatcher). A dispatcher applies the states only when its class is that most derived definition, so a subclass
@@ -19,7 +19,6 @@ method that calls `super()` into a patched base does not apply them twice.
 import functools
 
 _PREFIX = "_starvla_"
-_tags = {}  # (class, method name) -> the tags installed for it, in order
 _defining = {}  # (type, method name) -> the class in the type's MRO that defines it (a cache; classes do not change)
 
 
@@ -35,13 +34,18 @@ def _key(name, tag):
     return f"{_PREFIX}{name}_{tag}"
 
 
+def _order_key(name):
+    return f"{_PREFIX}{name}__order"
+
+
 def _dispatcher(cls, name, original):
-    tags = _tags.setdefault((cls, name), [])
+    order_key = _order_key(name)
 
     @functools.wraps(original)  # the original's signature, name and docstring (generate() inspects forward)
     def dispatch(self, *args, **kwargs):
         own = self.__dict__
-        states = [own[_key(name, tag)] for tag in tags if _key(name, tag) in own]
+        keys = own.get(order_key)  # this instance's states, in the order they were installed on it
+        states = [own[key] for key in keys if key in own] if keys else None
         if not states or _definition(type(self), name) is not cls:
             return original(self, *args, **kwargs)
         call = functools.partial(original, self)
@@ -66,16 +70,35 @@ class _Link:
         return self.state(self.call, self.instance, args, kwargs)
 
 
+class _Restore:
+    """Kept next to each state in the instance's `__dict__`: unpickled (a model loaded in a new process, where no class
+    is patched yet), it patches the class again and registers the tag, before the instance is used. Copies within a
+    process pass through it unchanged."""
+
+    __slots__ = ("cls", "name", "tag")
+
+    def __init__(self, cls, name, tag):
+        self.cls, self.name, self.tag = cls, name, tag
+
+    def __reduce__(self):
+        return (_restored, (self.cls, self.name, self.tag))
+
+
+def _restored(cls, name, tag):
+    ensure_installed(cls, name, tag)
+    return _Restore(cls, name, tag)
+
+
 def install(instance, name, tag, state):
     """Give `instance` the state `state` for its method `name` (patching the class once). Returns the state."""
     cls = _definition(type(instance), name)
-    current = vars(cls)[name]
-    if not getattr(current, "_starvla_dispatch", False):
-        setattr(cls, name, _dispatcher(cls, name, current))
-    tags = _tags.setdefault((cls, name), [])
-    if tag not in tags:
-        tags.append(tag)
-    vars(instance)[_key(name, tag)] = state
+    ensure_installed(cls, name, tag)
+    own, key = vars(instance), _key(name, tag)
+    order = own.get(_order_key(name)) or ()
+    if key not in order:  # a new tuple: a shallow copy made earlier keeps its own order
+        own[_order_key(name)] = (*order, key)
+    own[key] = state
+    own[key + "_class"] = _Restore(cls, name, tag)
     return state
 
 
@@ -85,9 +108,6 @@ def ensure_installed(cls, name, tag):
     current = vars(cls)[name]
     if not getattr(current, "_starvla_dispatch", False):
         setattr(cls, name, _dispatcher(cls, name, current))
-    tags = _tags.setdefault((cls, name), [])
-    if tag not in tags:
-        tags.append(tag)
 
 
 def state(instance, name, tag):
@@ -97,7 +117,12 @@ def state(instance, name, tag):
 
 def remove(instance, name, tag):
     """Take the state off the instance (its method runs as before); True if there was one."""
-    return vars(instance).pop(_key(name, tag), None) is not None
+    own, key = vars(instance), _key(name, tag)
+    own.pop(key + "_class", None)
+    order = own.get(_order_key(name))
+    if order and key in order:
+        own[_order_key(name)] = tuple(k for k in order if k != key)
+    return own.pop(key, None) is not None
 
 
 def original(cls, name):

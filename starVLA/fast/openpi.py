@@ -199,11 +199,12 @@ def use_sdpa(framework):
 def compile_layers(framework):
     """The compiled joint layer returns a zero gradient where eager autograd returns None (the prefix stream's last
     MLP, norm and output projection, which the loss does not reach). DeepSpeed's ZeRO optimizers turn a None gradient
-    into zeros themselves, so under DeepSpeed the update is the same; torch's AdamW skips a parameter whose gradient is
+    into zeros themselves, so under DeepSpeed with ZeRO (the starVLA configs: stage 2 or 3) the update is the same; torch's AdamW skips a parameter whose gradient is
     None and applies weight decay to one whose gradient is zero, so there the update would differ.
 
     So the compiled layers are installed but stay eager until the trainer's engine hook (fast.accelerate_engine, called
-    by every starVLA trainer before its first step) has seen a DeepSpeed engine. A training loop that steps a torch
+    by every starVLA trainer before its first step) has seen a DeepSpeed engine with a ZeRO optimizer stepping this
+    framework (that object: not a shallow copy of it). A training loop that steps a torch
     optimizer, or does not call the hook, keeps the eager layers (and is told so once). Not applicable at all with
     STARVLA_DISABLE_DEEPSPEED=1."""
     joint = getattr(framework, "forward_shared_gemma_layer", None)
@@ -239,8 +240,8 @@ def _remove(framework, why):
     for layer in getattr(getattr(vision_model, "encoder", None), "layers", None) or ():
         removed = regional.uncompile(layer, "forward") or removed
     vars(framework).pop("_starvla_openpi_gate", None)
-    print(f"[starVLA.fast] openpi_compile: not applicable without DeepSpeed ({why}): compiled layers give zero "
-          f"gradients where eager gives None, which torch's AdamW treats differently"
+    print(f"[starVLA.fast] openpi_compile: not applicable without a DeepSpeed ZeRO optimizer ({why}): compiled layers "
+          f"give zero gradients where eager gives None, which other optimizers treat differently"
           f"{'; the compiled layers installed before are removed' if removed else ''}", flush=True)
 
 
@@ -248,6 +249,10 @@ def require_deepspeed(engine):
     """Engine hook, run for every engine whatever STARVLA_FAST selects: openpi_compile's layers start compiling once a
     DeepSpeed engine steps the model, and are removed when another engine does."""
     deepspeed = type(engine).__module__.split(".")[0] == "deepspeed"
+    optimizer = getattr(engine, "optimizer", None)
+    # a ZeRO optimizer (stage 1/2/3) builds its flat gradients with zeros for None; a DeepSpeed engine without ZeRO
+    # steps the client's own optimizer (torch's AdamW, DeepSpeed's FusedAdam), which skips None gradients
+    zero = type(optimizer).__module__.startswith("deepspeed.runtime.zero.")
     model = getattr(engine, "module", engine)
     if not isinstance(model, torch.nn.Module):
         return
@@ -255,7 +260,13 @@ def require_deepspeed(engine):
         gate = getattr(module, "_starvla_openpi_gate", None)
         if gate is None:
             continue
-        if deepspeed:
-            gate.open = True
+        if deepspeed and zero:
+            from starVLA.fast import compile as regional
+
+            # this framework and its compiled layers (a shallow copy of it is another object: not admitted)
+            gate.admit(m for m in module.modules() if getattr(regional.compiled(m, "forward"), "gate", None) is gate)
+            gate.admit([module])
+        elif deepspeed:
+            _remove(module, f"the DeepSpeed engine steps a {type(optimizer).__name__}, not a ZeRO optimizer")
         else:
             _remove(module, f"the trainer steps a {type(engine).__name__}, not a DeepSpeed engine")

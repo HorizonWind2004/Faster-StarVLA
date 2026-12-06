@@ -22,36 +22,19 @@ other models in the process and in gradient-checkpoint recomputation.
 
 import torch
 import torch.nn.functional as F
+from torch.utils.weak import WeakIdKeyDictionary
 
 from starVLA.fast import _dispatch
+from starVLA.fast.hidden_only import plain_linear
 
 _MARK = "_starvla_repeated"  # (rows, repeats): what the processors read
-_NODE = "_starvla_repeated_node"  # a _Node: what the mark was made for, checked before a mark is trusted (eager)
-
-
-class _Node:
-    """What makes the tensor the output of that one repeat: its graph node (grad_fn), version counter, requires_grad
-    and storage (data_ptr / offset / shape / strides / dtype / device). An in-place change, detach_(),
-    requires_grad_(), set_() or `.data =` changes one of them.
-
-    The graph node is not part of the tensor's data: a pickled (torch.save) or copied marked tensor keeps no node, so
-    its mark is dropped when it is checked (the copy is another tensor, of no graph). Before, torch.save of a marked
-    tensor failed on the grad_fn."""
-
-    __slots__ = ("value",)
-
-    def __init__(self, value):
-        self.value = value
-
-    def __reduce__(self):
-        return (_no_mark, ())
-
-    def __deepcopy__(self, memo):
-        return None
-
-
-def _no_mark():
-    return None
+# what each mark was made for, checked before a mark is trusted (eager): the tensor's graph node (grad_fn), version
+# counter, requires_grad and storage (data_ptr / offset / shape / strides / dtype / device). An in-place change,
+# detach_(), requires_grad_(), set_() or `.data =` changes one of them. Kept here, keyed by the tensor's identity, not on
+# the tensor: a saved (torch.save, also with the default weights_only loading), pickled or copied marked tensor carries
+# only the (rows, repeats) tuple, no node, so its mark is dropped when it is checked (the copy is another tensor, of no
+# graph).
+_nodes = WeakIdKeyDictionary()
 
 
 def _node(state):
@@ -68,7 +51,7 @@ def repeat_condition(states, repeats, dtype=None):
         repeated = repeated.to(dtype)
     if not repeated.is_inference():  # an inference tensor has no version counter (and no training step uses one)
         setattr(repeated, _MARK, (states.shape[0], repeats))
-        setattr(repeated, _NODE, _Node(_node(repeated)))
+        _nodes[repeated] = _node(repeated)
     return repeated
 
 
@@ -79,12 +62,12 @@ def _marked(state):
     mark = getattr(state, _MARK, None)
     if mark is None:
         return False
-    node = getattr(state, _NODE, None)
-    if (node is not None and node.value == _node(state) and state.shape[0] == mark[0] * mark[1]
+    node = _nodes.get(state)
+    if (node is not None and node == _node(state) and state.shape[0] == mark[0] * mark[1]
             and not state.retains_grad and not state._backward_hooks):
         return True
     setattr(state, _MARK, None)
-    setattr(state, _NODE, None)
+    _nodes.pop(state, None)
     return False
 
 
@@ -102,7 +85,8 @@ class _ProjectOnce:
         # eager: check the mark here too (a block called directly); a compiled block is reached through the DiT, whose
         # forward has checked it (Dynamo cannot read version counters without a graph break)
         mark = None if encoder_hidden_states is None else getattr(encoder_hidden_states, _MARK, None)
-        if mark is not None and not torch.compiler.is_compiling() and not _marked(encoder_hidden_states):
+        if mark is not None and not torch.compiler.is_compiling() and not (
+                _marked(encoder_hidden_states) and _plain_projections(attn)):
             mark = None
         if (mark is None or args or kwargs or hidden_states.ndim != 3 or attn.spatial_norm is not None
                 or attn.group_norm is not None or attn.norm_cross or attn.residual_connection):
@@ -135,6 +119,13 @@ class _ProjectOnce:
         return hidden_states / attn.rescale_output_factor
 
 
+def _plain_projections(attn):
+    """Key and value projections that are plain torch Linears without hooks (hidden_only.plain_linear): projecting
+    one copy and repeating is then the same as projecting every copy. A hook or another forward may treat rows
+    differently."""
+    return plain_linear(attn.to_k) and plain_linear(attn.to_v)
+
+
 def _check_marks(call, dit, args, kwargs):
     """State of the DiT's forward (see starVLA/fast/_dispatch.py): checks the marks of its conditioning once per
     forward, outside any compiled block (the processors then read the mark only), and says once if a training forward
@@ -143,6 +134,15 @@ def _check_marks(call, dit, args, kwargs):
         args[1] if len(args) > 1 else None)
     states = list(states) if isinstance(states, (list, tuple)) else [] if states is None else [states]
     marked = [_marked(state) for state in states]
+    if any(marked) and not all(_plain_projections(block.attn1) for block in dit.transformer_blocks
+                               if isinstance(getattr(block.attn1, "processor", None), _ProjectOnce)):
+        for state in states:  # a projection with hooks (or another forward): every copy is projected, as upstream
+            setattr(state, _MARK, None)
+            _nodes.pop(state, None)
+        if not _reported.get("projections"):
+            _reported["projections"] = True
+            print("[starVLA.fast] condition_once: a key / value projection of the action DiT has hooks or its own "
+                  "forward; its conditioning is projected as upstream", flush=True)
     if states and not all(marked) and dit.training and not _reported.get("unmarked"):
         _reported["unmarked"] = True
         print(f"[starVLA.fast] condition_once: a training forward of the action DiT got conditioning that is not "
@@ -180,7 +180,11 @@ def apply(framework):
         return False
     attentions = [block.attn1 for dit in dits for block in dit.transformer_blocks
                   if getattr(getattr(block, "attn1", None), "is_cross_attention", False)]
-    if not all(isinstance(a.processor, (AttnProcessor2_0, _ProjectOnce)) for a in attentions):
+    # exactly diffusers' processor (or ours over it): a subclass may compute something else, which the projected path
+    # (a copy of AttnProcessor2_0) would skip
+    if not all(type(a.processor) is AttnProcessor2_0
+               or (type(a.processor) is _ProjectOnce and type(a.processor.original) is AttnProcessor2_0)
+               for a in attentions):
         print("[starVLA.fast] condition_once: a cross-attention of the action DiT runs another attention processor "
               "than diffusers' AttnProcessor2_0; not applicable", flush=True)
         return False
