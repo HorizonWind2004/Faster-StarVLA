@@ -435,3 +435,19 @@ torch.load's default `weights_only`; openpi_compile's gate was shared by deep an
 DeepSpeed engine (now: only the model a DeepSpeed engine with a ZeRO optimizer steps); and the order in which several
 paths wrap one method was the process's first, not the instance's. The GPU timing of `all` is still to be
 re-measured.
+
+The round-3 handover adds a conservative version gate before fast-path selection: every registered path lists its
+library dependencies, and missing or unverified releases decline with one warning per path. CPU verification uses
+torch 2.9.1, transformers 4.57.0 / 5.24.1, diffusers 0.36.0 and DeepSpeed 0.16.9; real distributed DeepSpeed and GPU
+execution are not claimed by these CPU checks. Compilation also declines an unfamiliar or missing TF5 output
+collector. Checks 43–44 exercise the declines. The version and coverage table is in details.md. Upstream PI0
+construction, rotary-input requirements and the CPU ZeRO-3 failure remain out of scope.
+
+CPU completion checks: the full tests/ suite passes 108 tests and 2 subtests in each environment, including all 43
+fast regression checks. The fresh 221-cell comparison finishes at 220 PASS / 0 FAIL / 1 UPSTREAM_ERROR (0107_zero3).
+The framework driver passes 17 Qwen checks per environment and 10 OpenPI checks on TF4; TF5 OpenPI fails during the
+unpatched reference build (pad_token_id). An initial LangForce cycle had 340 train1 gradient differences, maximum
+5.03e-8. It did not recur in 124 upstream runs (16 varied temporary allocations) or eight fast runs; their outputs
+agree. With MKL_CBWR=COMPATIBLE, two upstream and two fast runs agree bitwise and the complete cycle group passes
+9/9. The review harness now defaults to that reproducible mode for exact comparisons. The precise cause of the
+initial uncontrolled mismatch remains unproven; no product numerical behavior was changed to hide it.

@@ -184,6 +184,9 @@ def selection():
     for name, (var, _) in REMOVED.items():
         if os.environ.get(var, "0") not in _OFF:
             _note_removed(name)
+    from starVLA.fast import _versions
+
+    names = {name for name in names if _versions.allowed(name)}  # library versions it was not verified on: upstream
     _cache = ((spec, legacy), frozenset(names))
     return _cache[1]
 

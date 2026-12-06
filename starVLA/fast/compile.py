@@ -225,18 +225,34 @@ _UNSET = object()
 
 
 def _traceable_output_capture():
+    """True when compiled layers can record outputs as upstream: transformers 4.x (the layers return them), or
+    transformers 5's collector as verified (a CompileableContextVar with get / set / reset), which is replaced by a
+    _ThreadCollector. Any other collector (another transformers version): False, after one warning; the compile paths
+    then decline."""
     try:
         from transformers.utils import output_capturing
-    except ImportError:  # transformers 4.x: outputs are returned by the layers, nothing to replace
-        return
+    except ImportError:
+        from starVLA.fast import _versions
+
+        # Only the verified 4.x release returns outputs directly from its layers.
+        if _versions.installed("transformers") == "4.57.0":
+            return True
+        output_capturing = None
     current = getattr(output_capturing, "_active_collector", None)
-    if current is None or isinstance(current, _ThreadCollector) or not callable(getattr(current, "get", None)):
-        return
+    if isinstance(current, _ThreadCollector):
+        return True
+    if (type(current).__name__ != "CompileableContextVar"
+            or not all(callable(getattr(current, m, None)) for m in ("get", "set", "reset"))):
+        if not _gc.get("collector_reported"):
+            _gc["collector_reported"] = True
+            print("[starVLA.fast] compile: transformers' output collector is not the one these paths were verified "
+                  f"with ({type(current).__name__}); the layers run as upstream", flush=True)
+        return False
     output_capturing._active_collector = _ThreadCollector(current)
+    return True
 
 
 def _compile_forwards(layers, dynamic, options=None, gate=None):
-    _traceable_output_capture()
     _raise_cache_limits(len(layers))
     failed = set()
     for layer in layers:
@@ -258,7 +274,6 @@ def uncompile(owner, name):
 def compile_method(owner, name, variants, dynamic=True, options=RANDOM_OPTIONS, gate=None):
     """Compile `owner.<name>` for training calls: a method that Dynamo specialises on a Python argument (a layer
     index), `variants` times."""
-    _traceable_output_capture()
     _raise_cache_limits(variants)
     cls = _dispatch._definition(type(owner), name)
     _dispatch.install(owner, name, _TAG, _Compiled(cls, name, dynamic, options, set(), _kind(owner), gate))
@@ -312,6 +327,8 @@ def _apply(vlm, paths, dynamic=True, prepare=None):
     # Dynamo cannot trace the flash-attn extension call: those layers stay eager
     owner = _modules(vlm, path.rsplit(".", 1)[0])
     if attention_implementation(owner, getattr(vlm, "model", None)) == "flash_attention_2":
+        return False
+    if not _traceable_output_capture():
         return False
     if not getattr(layers, "_starvla_compiled", False):
         _compile_forwards(layers, dynamic, RANDOM_OPTIONS)
@@ -475,6 +492,8 @@ def apply_head(framework):
         kinds.append((MLPResNet, "mlp_resnet_blocks"))
     except ImportError:
         pass
+    if not _traceable_output_capture():
+        return False
     found = False
     for module in framework.modules():
         for kind, name in kinds:

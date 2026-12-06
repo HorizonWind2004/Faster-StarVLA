@@ -33,6 +33,41 @@ selects: the flow-matching frameworks build their repeated conditioning with `co
 `**hidden_only.no_logits(self.qwen_vl_interface)` to the backbone call (empty unless hidden_only applies). A fast path is a module with `apply(target) -> bool` and one line in
 [`FAST_PATHS`](../../starVLA/fast/__init__.py); it returns `False` where it does not fit, and the log lists it as not applicable. The exact paths that patch the transformers model code or move work into the data-loader workers are implemented in [`starVLA/model/modules/vlm/monkey_patch.py`](../../starVLA/model/modules/vlm/monkey_patch.py) and [`starVLA/dataloader/worker_prep.py`](../../starVLA/dataloader/worker_prep.py), the two files of the upstream pull request; their modules in `starVLA/fast/` are the registry entries.
 
+## Library compatibility
+
+Selection checks [`_versions.py`](../../starVLA/fast/_versions.py) before importing a selected path.
+Each registered path has a dependency entry (`REQUIRES`); the table below groups identical entries.
+Missing dependencies and versions outside the exact releases listed here decline to upstream with one warning
+per path per process. Local build suffixes (for example `+cu129`) are ignored. There is no override for unverified
+versions. Version checks do not repair upstream model construction or input errors.
+
+| Library | Verified CPU environment releases | Declines | Untested |
+|---|---|---|---|
+| transformers | 4.57.0, 5.24.1 | Other releases; compiled paths also decline an absent or unknown TF5 output collector | Other patch/minor/major releases |
+| torch | 2.9.1 (`+cu129` installed, CPU execution) | Other releases | GPU execution in this round |
+| diffusers | 0.36.0 | Missing or other releases | Other releases |
+| deepspeed | 0.16.9 (CPU helper tests and engine/ZeRO contract doubles) | Missing or other releases; OpenPI compilation stays eager without a matching ZeRO engine | Real distributed/GPU optimizer execution in this round |
+
+Both Transformers environments contain the same torch, diffusers and DeepSpeed releases above. “Verified” means
+CPU regression coverage of applicable paths, not that every framework builds or that GPU performance was measured.
+
+| Paths | Libraries checked |
+|---|---|
+| `sdpa`, `attn_mask`, `hidden_only`, `vision_attn`, `vision_attn_relaxed`, `vision_pos`, `worker_prep`, `worker_prep_framework`, `compile_lm`, `compile_vision`, `worker_examples`, `openpi_one_pass`, `unused_views`, `openpi_sdpa` | torch, transformers |
+| `video_prep`, `text_longest`, `compile_world_model`, `compile_head` | torch, transformers, diffusers |
+| `openpi_compile` | torch, transformers, deepspeed |
+| `allreduce`, `unit_clip`, `adamw_compiled`, `grad_cast`, `reduce_to_owner` | torch, deepspeed |
+| `condition_once` | torch, diffusers |
+| `frozen_no_grad`, `tf32`, `gc_freeze` | torch |
+
+Within verified releases, existing model/signature and numerical probes still decide applicability. TF4 returns
+layer outputs directly; TF5 compilation checks its output collector before replacing it. An unfamiliar or missing
+collector leaves the layers eager and logs once. Regression checks 43–44 simulate unverified/missing dependencies
+and an unfamiliar/missing collector, and check decline, warning counts and unchanged model outputs.
+
+Known upstream errors remain unchanged: PI0 construction on Transformers 5.24.1, Qwen `get_rope_index` requiring
+`mm_token_type_ids` on that release, and CPU matrix cell `0107_zero3`. These are not fixed by the fast paths.
+
 ## Every fast path
 
 | Fast path | Level | Acts on | What it does, and where it applies |

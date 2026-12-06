@@ -1571,7 +1571,7 @@ def _collector_of_a_running_forward():
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
         future = pool.submit(run)
         assert entered.wait(60)
-        regional._compile_forwards([torch.nn.Linear(2, 2)], dynamic=True)  # another model's layer, in this thread
+        assert regional._traceable_output_capture()  # what compiling another model's layers does, in this thread
         release.set()
         out = future.result()
     hook.remove()
@@ -1867,6 +1867,121 @@ def _dispatch_order_is_per_instance():
     masks = [torch.ones(2, dtype=torch.bool), torch.ones(2, dtype=torch.bool), torch.zeros(2, dtype=torch.bool)]
     model.embed_prefix(images, masks, torch.ones(2, 2, dtype=torch.long), torch.ones(2, 2, dtype=torch.bool))
     assert seen == [4], seen
+
+
+@check(43)
+def _unverified_versions_decline():
+    """Version policy: a fast path whose libraries are installed in a version it was not verified on is left out of
+    the selection with one warning (the upstream code runs, results unchanged)."""
+    import contextlib
+    import io
+
+    from starVLA import fast
+    from starVLA.fast import _versions
+
+    saved_env = {k: os.environ.get(k) for k in ("STARVLA_FAST", "STARVLA_FAST_UNVERIFIED")}
+    saved_installed = dict(_versions._installed)
+    try:
+        os.environ.pop("STARVLA_FAST_UNVERIFIED", None)
+        os.environ["STARVLA_FAST"] = "max"
+        assert set(_versions.REQUIRES) == set(fast.FAST_PATHS)
+        assert fast.selection() == fast.LEVELS["max"]  # these environments are verified
+        _versions.installed("transformers")
+        _versions._installed["transformers"] = "4.58.0"
+        _versions._installed["deepspeed"] = "0.17.1"
+        _versions._warned.clear()
+        fast._cache = (None, frozenset())
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            chosen = fast.selection()
+            fast._cache = (None, frozenset())
+            fast.selection()  # one warning per path, not per call
+        on_transformers = {n for n in fast.LEVELS["max"] if "transformers" in _versions.REQUIRES[n]}
+        on_deepspeed = {n for n in fast.LEVELS["max"] if "deepspeed" in _versions.REQUIRES[n]}
+        assert on_transformers and not chosen & (on_transformers | on_deepspeed), chosen
+        assert chosen == fast.LEVELS["max"] - on_transformers - on_deepspeed
+        warnings = [line for line in log.getvalue().splitlines() if "not verified on" in line]
+        assert len(warnings) == len(on_transformers | on_deepspeed), warnings
+        # a backbone gets nothing that depends on transformers: same outputs as upstream
+        torch.manual_seed(0)
+        model = _tiny("qwen3").train()
+        reference = copy.deepcopy(model)
+        inputs = _inputs(model, [(4, 4)] * 4)
+        applied, _ = fast._run("backbone", SimpleNamespace(model=model))
+        assert not set(applied) & on_transformers, applied
+        torch.manual_seed(1)
+        a = model(**inputs, output_hidden_states=True, use_cache=False)
+        torch.manual_seed(1)
+        b = reference(**inputs, output_hidden_states=True, use_cache=False)
+        assert torch.equal(a.logits, b.logits) and all(torch.equal(x, y) for x, y in zip(a.hidden_states, b.hidden_states))
+        # Missing dependencies also decline, and no environment override bypasses the gate.
+        _versions._installed["diffusers"] = None
+        os.environ["STARVLA_FAST_UNVERIFIED"] = "1"
+        fast._cache = (None, frozenset())
+        assert "condition_once" not in fast.selection()
+        assert not fast.selection() & on_transformers
+    finally:
+        _versions._installed.clear()
+        _versions._installed.update(saved_installed)
+        fast._cache = (None, frozenset())
+        for k, v in saved_env.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+
+
+@check(44)
+def _unknown_output_collector_declines():
+    """Version policy: the compile paths rely on transformers 5's output collector (a CompileableContextVar, replaced
+    by a per-thread equivalent). A transformers whose collector is anything else (simulated here) makes them decline
+    with one warning; the layers run as upstream."""
+    import contextlib
+    import io
+    import types
+
+    import transformers.utils
+
+    from starVLA.fast import compile as regional
+
+    class Unknown:  # another implementation of the collector
+        def get(self):
+            return None
+
+        def set(self, value):
+            return None
+
+        def reset(self, token):
+            return None
+
+    # Import/build upstream before replacing the module: TF5 lazily imports other
+    # output_capturing helpers during model construction, outside this patch.
+    model = _tiny("qwen3").train()
+    fake = types.ModuleType("transformers.utils.output_capturing")
+    fake._active_collector = Unknown()
+    saved_module = sys.modules.get("transformers.utils.output_capturing")
+    saved_attribute = getattr(transformers.utils, "output_capturing", None)
+    sys.modules["transformers.utils.output_capturing"] = fake
+    transformers.utils.output_capturing = fake
+    try:
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            assert not regional.apply_lm(SimpleNamespace(model=model))
+            assert not regional.apply_head(_MarkingFramework(_dit()))
+        assert regional.compiled(model.model.language_model.layers[0]) is None
+        assert log.getvalue().count("not the one these paths were verified with") == 1, log.getvalue()
+        assert isinstance(fake._active_collector, Unknown)  # left alone
+        del fake._active_collector
+        assert not regional.apply_lm(SimpleNamespace(model=model))
+        assert regional.compiled(model.model.language_model.layers[0]) is None
+    finally:
+        if saved_module is None:
+            sys.modules.pop("transformers.utils.output_capturing", None)
+        else:
+            sys.modules["transformers.utils.output_capturing"] = saved_module
+        if saved_attribute is None:
+            delattr(transformers.utils, "output_capturing")
+        else:
+            transformers.utils.output_capturing = saved_attribute
 
 
 # ---------------------------------------------------------------------------------------------------------------------

@@ -220,6 +220,9 @@ def compile_layers(framework):
         return True
     from starVLA.fast import compile as regional
 
+    if not regional._traceable_output_capture():
+        return False
+
     gate = regional.Gate("openpi_compile", "waits for the trainer's DeepSpeed engine (fast.accelerate_engine): with "
                          "another optimizer its zero gradients would be decayed where eager gives None")
     vision_model = getattr(getattr(framework.vlm, "vision_tower", None), "vision_model", None)
