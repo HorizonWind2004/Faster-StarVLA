@@ -51,7 +51,7 @@ are on. Add or remove one by name: `STARVLA_FAST=all,-compile_lm`. The same vari
 ## Agent Optimization History
 
 Each column is one timing run of the headline recipe against the frozen baseline (906.9 ms).
-[Work log](docs/faster/WORK_LOG.md), including the rounds that did not help.
+[Work log](docs/faster/WORK_LOG.md), including the rounds that did not help. Full report with figures (Chinese): [docs/faster/report](docs/faster/report/README.md).
 
 <p align="center">
   <picture>
